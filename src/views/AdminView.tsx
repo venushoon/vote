@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import QRCode from "react-qr-code";
-import { hasUnsaved, saveNow, useSaveState } from "../saving";
+import { hasUnsaved, resetSaveState, saveNow, useSaveState } from "../saving";
 import { DEFAULT_DESC, isPollClosed } from "../store";
 import type { AuthMode, Option, Poll, Visibility, VoteLimit } from "../store";
 import { Choice, DraftInput, DraftTextarea, Results } from "../ui";
@@ -77,7 +77,7 @@ function SaveBar({ connected, updatedAt }: { connected: boolean; updatedAt?: num
   const message = {
     dirty: "아직 저장하지 않은 내용이 있습니다",
     saving: connected ? "저장하는 중입니다…" : "인터넷이 끊겨 저장을 기다리는 중입니다",
-    failed: "저장하지 못했습니다. 내용을 확인하고 다시 저장해 주세요",
+    failed: "저장하지 못했습니다. 바꾼 내용을 다시 입력해 주세요",
     saved: `모두 저장되었습니다${time ? ` (${time})` : ""}`,
   }[status];
   const done = justSaved && status === "saved";
@@ -110,6 +110,7 @@ export function PollRoom(props: RoomProps) {
   const [tab, setTab] = useState<Tab>("settings");
   const expected = poll.expectedVoters ?? 0;
 
+  useEffect(resetSaveState, []);
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => { if (hasUnsaved()) e.preventDefault(); };
     window.addEventListener("beforeunload", warn);

@@ -8,6 +8,7 @@ const dirty = new Set<() => void>();
 const inflight = new Set<Promise<unknown>>();
 const listeners = new Set<() => void>();
 let failed = false;
+let scope = 0;
 let savedAt: number | null = null;
 let snapshot: SaveState = { status: "saved", savedAt: null };
 
@@ -21,14 +22,23 @@ function refresh() {
 export const markDirty = (flush: () => void) => { dirty.add(flush); refresh(); };
 export const clearDirty = (flush: () => void) => { dirty.delete(flush); refresh(); };
 
+/** 다른 투표를 열 때 부른다. 이전 투표의 저장 시각이나 실패가 새 투표에 보이지 않게 한다. */
+export function resetSaveState() {
+  scope++;
+  failed = false;
+  savedAt = null;
+  refresh();
+}
+
 /** 저장 요청을 지켜보다가 서버가 받아 준 때에만 저장됨으로 바꾼다. */
 export function track<T>(work: Promise<T>): Promise<T> {
+  const started = scope;
   failed = false;
   inflight.add(work);
   refresh();
   work.then(
-    () => { savedAt = Date.now(); },
-    () => { failed = true; }
+    () => { if (started === scope) savedAt = Date.now(); },
+    () => { if (started === scope) failed = true; }
   ).finally(() => { inflight.delete(work); refresh(); });
   return work;
 }
