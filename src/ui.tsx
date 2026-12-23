@@ -34,20 +34,23 @@ export function Tally({ votes, max, size }: { votes: number; max: number; size: 
   );
 }
 
-export function Results({ options, closed }: { options: Option[]; closed: boolean }) {
+/** wide: 넓은 화면에서 이름, 正 자, 득표를 한 줄에 놓고 비율도 보여 준다 */
+export function Results({ options, closed, wide = false }: { options: Option[]; closed: boolean; wide?: boolean }) {
   const max = Math.max(0, ...options.map((o) => o.votes));
+  const total = options.reduce((a, o) => a + o.votes, 0);
   return (
     <ol>
       {options.map((o) => (
-        <li key={o.id} className="flex items-end gap-4 py-3 border-b border-rule last:border-b-0">
-          <div className="flex-1 min-w-0">
-            <div className="font-semibold flex flex-wrap items-center gap-x-3">
+        <li key={o.id} className={`flex items-end gap-4 border-b border-rule last:border-b-0 ${wide ? "py-3 sm:py-4 sm:items-center" : "py-3"}`}>
+          <div className={`flex-1 min-w-0 ${wide ? "sm:flex sm:items-center" : ""}`}>
+            <div className={`font-semibold flex flex-wrap items-center gap-x-3 ${wide ? "sm:w-[30%] sm:shrink-0 sm:pr-5 sm:text-lg" : ""}`}>
               {o.label || "(이름 없는 보기)"}
               {closed && max > 0 && o.votes === max && <span className="text-stamp border-2 border-stamp rounded-sm px-1.5 text-xs font-bold">최다 득표</span>}
             </div>
-            <Tally votes={o.votes} max={max} size="34px" />
+            <div className="flex-1 min-w-0"><Tally votes={o.votes} max={max} size={wide ? "40px" : "34px"} /></div>
           </div>
-          <div className="shrink-0 font-bold tabular-nums text-2xl">{o.votes}<span className="font-medium ml-0.5 text-sm">표</span></div>
+          <div className="shrink-0 min-w-[3.75rem] text-right font-bold tabular-nums text-2xl">{o.votes}<span className="font-medium ml-0.5 text-sm">표</span></div>
+          {wide && <div className="shrink-0 w-12 text-right text-muted tabular-nums">{total ? Math.round((o.votes / total) * 100) : 0}%</div>}
         </li>
       ))}
     </ol>

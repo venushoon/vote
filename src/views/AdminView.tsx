@@ -248,65 +248,149 @@ function Settings({ poll, options, roster, votedCount, isWorking, connected, pat
   );
 }
 
-function ResultsTab({ poll, options, isClosed, isVisible, saveCSV }: RoomProps) {
-  // 이 화면이 교실 화면에 비치고 있을 수 있으므로 발표 전에는 가려 둔다
-  const [peek, setPeek] = useState(false);
-  const covered = poll.visibilityMode === "announced" && !(poll.announced && isClosed) && !peek;
-  const total = options.reduce((a, o) => a + o.votes, 0);
+/** 탭마다 같은 틀을 쓴다: 종이 한 장, 위에 제목과 버튼 한 줄 */
+function Sheet({ title, note, actions, children }: { title: string; note?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section className="max-w-3xl pb-12">
-      <div className="paper px-5 sm:px-7 py-4">
-        <h2 className="text-lg font-bold flex justify-between">{isClosed ? "투표 결과" : "현재 결과"}<span className="font-normal text-muted">총 {total}표</span></h2>
-        {covered ? (
-          <div className="py-10 text-center">
-            <p className="text-lg">아직 발표하지 않은 결과입니다.<br />위의 "결과 발표"를 누르면 한 표씩 열어 보여 줍니다.</p>
-            <button onClick={() => setPeek(true)} className="btn-text mt-4">선생님만 먼저 보기</button>
-          </div>
-        ) : isVisible ? <Results options={options} closed={isClosed} /> : <p className="py-10 text-center text-lg text-muted">"마감 후 공개"로 정한 투표입니다. 마감하면 여기에 결과가 나옵니다.</p>}
+    <section aria-label={title} className="paper mb-12">
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 sm:px-7 py-4 min-h-[76px] border-b-2 border-ink">
+        <h2 className="text-xl font-bold">{title}{note && <span className="ml-3 text-base font-normal text-muted">{note}</span>}</h2>
+        {actions && <div className="flex flex-wrap items-center gap-2 max-w-full">{actions}</div>}
       </div>
-      <div className="mt-5 flex flex-wrap gap-2">
-        <button onClick={saveCSV} className="btn-plain">엑셀로 저장</button>
-      </div>
+      {children}
     </section>
   );
 }
 
-function Voters({ poll, voterRows, isWorking, removeVoter }: RoomProps) {
+/** "발표 후 공개" 투표를 아직 발표하지 않았는지. 교실 화면에 비칠 수 있어 득표와 고른 보기를 가려 둔다. */
+const beforeAnnounce = (poll: Poll, isClosed: boolean) => poll.visibilityMode === "announced" && !(poll.announced && isClosed);
+
+function ResultsTab({ poll, options, isClosed, isVisible, saveCSV }: RoomProps) {
+  const [peek, setPeek] = useState(false);
+  const covered = beforeAnnounce(poll, isClosed) && !peek;
+  const total = options.reduce((a, o) => a + o.votes, 0);
   return (
-    <section className="max-w-3xl pb-12">
-      {poll.anonymous && <p className="mb-5 bg-white border-l-4 border-ink px-4 py-3">익명 투표에서는 누가 무엇을 골랐는지 선생님도 볼 수 없습니다. 그래서 한 사람의 표만 골라 지울 수도 없습니다.</p>}
-      {voterRows.length === 0 ? (
-        <p className="border-2 border-dashed border-ink/40 text-center px-6 py-14 text-lg">아직 투표한 사람이 없습니다.<br />"QR 코드와 링크"를 학생에게 보여 주세요.</p>
-      ) : (
-        <ul className="paper divide-y divide-rule">
-          {voterRows.map((row) => (
-            <li key={row.key} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 sm:px-5 py-3">
-              <span className="w-32 font-bold">{row.name}</span>
-              <span className="flex-1 min-w-[120px] font-medium">{row.choices.join(", ")}</span>
-              <time className="text-sm text-muted">{new Date(row.at).toLocaleString("ko-KR", { dateStyle: "short", timeStyle: "short" })}</time>
-              {row.bid && <button onClick={() => removeVoter(row)} disabled={isWorking} className="btn-text">삭제</button>}
-            </li>
+    <Sheet title={isClosed ? "투표 결과" : "현재 결과"} note={`총 ${total}표`} actions={<button onClick={saveCSV} className="btn-plain">엑셀로 저장</button>}>
+      {covered ? (
+        <div className="px-6 py-16 text-center">
+          <p className="text-lg leading-relaxed">아직 발표하지 않은 결과입니다.<br />위의 "결과 발표"를 누르면 한 표씩 열어 보여 줍니다.</p>
+          <button onClick={() => setPeek(true)} className="btn-text mt-4">선생님만 먼저 보기</button>
+        </div>
+      ) : isVisible ? <div className="px-5 sm:px-7 py-1"><Results options={options} closed={isClosed} wide /></div>
+        : <p className="px-6 py-16 text-center text-lg text-muted">"마감 후 공개"로 정한 투표입니다. 마감하면 여기에 결과가 나옵니다.</p>}
+    </Sheet>
+  );
+}
+
+type VoterView = "name" | "choice" | "time";
+const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, "ko", { numeric: true });
+
+function Voters({ poll, options, roster, voterRows, isClosed, isWorking, removeVoter }: RoomProps) {
+  const [picked, setView] = useState<VoterView>("name");
+  const [peek, setPeek] = useState(false);
+  const covered = !poll.anonymous && beforeAnnounce(poll, isClosed) && !peek;
+  const view = covered && picked === "choice" ? "name" : picked;
+  const [find, setFind] = useState("");
+  const [removing, setRemoving] = useState(false);
+  const nameless = !!poll.anonymous && poll.authMode !== "roster";
+  const count = voterRows.length;
+
+  if (count === 0 || nameless) {
+    return (
+      <Sheet title="투표한 사람" note={`${count}명`}>
+        <p className="px-6 py-16 text-center text-lg leading-relaxed">
+          {count === 0 ? <>아직 투표한 사람이 없습니다.<br />"QR 코드와 링크"를 학생에게 보여 주세요.</>
+            : <>이름을 받지 않는 익명 투표라 명단이 없습니다.<br />지금까지 {count}명이 투표했습니다.</>}
+        </p>
+      </Sheet>
+    );
+  }
+
+  const word = find.trim();
+  const rows = voterRows.filter((r) => !word || r.name.includes(word));
+  if (view !== "time") rows.sort(byName);
+  const voted = new Set(voterRows.map((r) => r.name));
+  const waiting = poll.authMode === "roster" ? roster.filter((name) => !voted.has(name)) : [];
+  // 삭제된 보기에 투표한 사람도 빠뜨리지 않는다
+  const labels = [...new Set([...options.map((o) => o.label), ...voterRows.flatMap((r) => r.choices)])];
+  const views: Array<[VoterView, string]> = poll.anonymous || covered ? [["name", "이름순"], ["time", "투표한 순서"]] : [["name", "이름순"], ["choice", "보기별"], ["time", "투표한 순서"]];
+
+  return (
+    <Sheet title="투표한 사람" note={`${count}명`} actions={
+      <>
+        {count >= 10 && <input type="search" value={find} onChange={(e) => setFind(e.target.value)} aria-label="이름 찾기" placeholder="이름 찾기" className="field !w-40 !py-2 min-h-[44px]" />}
+        <div role="group" aria-label="보는 방법" className="order-3 sm:order-none flex border border-ink/40 rounded-md overflow-hidden">
+          {views.map(([id, text]) => (
+            <button key={id} onClick={() => { setView(id); if (id === "choice") setRemoving(false); }} aria-pressed={view === id}
+              className={`min-h-[42px] px-3 sm:px-4 whitespace-nowrap border-l border-ink/40 first:border-l-0 focus-visible:outline-offset-[-3px] ${view === id ? "bg-ink text-white font-semibold" : "bg-white hover:bg-desk/50"}`}>{text}</button>
           ))}
-        </ul>
+        </div>
+        {!poll.anonymous && view !== "choice" && <button onClick={() => setRemoving((v) => !v)} aria-pressed={removing} className="btn-text">{removing ? "삭제 마치기" : "표 삭제하기"}</button>}
+      </>
+    }>
+      {waiting.length > 0 && (
+        <p className="px-5 sm:px-7 py-3.5 bg-desk/50 border-b border-ink leading-relaxed"><strong>아직 투표하지 않은 사람 {waiting.length}명</strong><span className="ml-3">{waiting.join(", ")}</span></p>
       )}
-    </section>
+      {poll.anonymous && <p className="px-5 sm:px-7 py-3.5 border-b border-rule text-muted">익명 투표라 누가 무엇을 골랐는지는 선생님도 볼 수 없습니다. 한 사람의 표만 골라 지울 수도 없습니다.</p>}
+      {covered && (
+        <p className="px-5 sm:px-7 py-2 border-b border-rule flex flex-wrap items-center gap-x-3">발표 전이라 고른 보기는 가려 두었습니다.<button onClick={() => setPeek(true)} className="btn-text">선생님만 먼저 보기</button></p>
+      )}
+      {rows.length === 0 ? <p className="px-6 py-12 text-center text-lg">"{word}"와 일치하는 이름이 없습니다.</p>
+        : view === "choice" ? (
+          <dl>
+            {labels.map((label) => {
+              const people = rows.filter((r) => r.choices.includes(label));
+              return (
+                <div key={label} className="sm:flex border-b border-rule last:border-b-0 px-5 sm:px-7 py-4">
+                  <dt className="sm:w-[28%] shrink-0 pr-5 font-bold text-lg leading-snug">{label || "(이름 없는 보기)"}<span className="ml-2 text-base font-medium text-stamp whitespace-nowrap">{people.length}명</span></dt>
+                  <dd className="flex-1 min-w-0 flex flex-wrap gap-x-5 gap-y-1.5 mt-2 sm:mt-0.5">
+                    {people.length ? people.map((r) => <span key={r.key} className="whitespace-nowrap">{r.name}</span>) : <span className="text-muted">없음</span>}
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+        ) : (
+          // 이름이 위에서 아래로 이어지도록 여러 단으로 나눈다. 60명이어도 스무 줄이면 끝난다
+          <ul className={`px-5 sm:px-7 py-2 gap-x-10 [column-rule:1px_solid_#B9C8D6] ${rows.length > 6 ? "sm:columns-2" : ""} ${rows.length > 12 ? "lg:columns-3" : ""}`}>
+            {rows.map((r) => (
+              <li key={r.key} className="break-inside-avoid flex items-center gap-3 min-h-[40px] border-b border-rule/60">
+                <span className="w-[5.5rem] shrink-0 font-bold truncate" title={r.name}>{r.name}</span>
+                <span className="flex-1 min-w-0 truncate" title={covered ? undefined : r.choices.join(", ")}>{!covered && r.choices.join(", ")}</span>
+                {view === "time" && !removing && <time className="shrink-0 text-sm text-muted tabular-nums">{new Date(r.at).toLocaleTimeString("ko-KR", { hour: "numeric", minute: "2-digit" })}</time>}
+                {removing && r.bid && <button onClick={() => removeVoter(r)} disabled={isWorking} aria-label={`${r.name} 표 삭제`} className="shrink-0 min-h-[36px] px-2 font-semibold text-pen underline underline-offset-4">삭제</button>}
+              </li>
+            ))}
+          </ul>
+        )}
+    </Sheet>
   );
 }
 
 function LinkTab({ studentLink, copyLink, onBigQr }: RoomProps) {
+  const row = "flex-1 flex flex-col justify-center px-5 sm:px-8 py-5 border-b border-rule last:border-b-0";
   return (
-    <section className="pb-12 flex flex-col sm:flex-row gap-8 items-start">
-      <div className="w-full max-w-[300px]">
-        <div className="paper p-5"><QRCode value={studentLink} size={260} fgColor="#17233F" className="w-full h-auto" /></div>
-        <button onClick={onBigQr} className="btn-primary w-full mt-3 min-h-[52px] text-lg">QR 코드 크게 보기</button>
+    <section aria-label="QR 코드와 링크" className="paper mb-12 md:flex">
+      <div className="shrink-0 p-6 sm:p-8 border-b-2 md:border-b-0 md:border-r-2 border-ink">
+        <QRCode value={studentLink} size={320} fgColor="#17233F" className="block w-full max-w-[320px] h-auto mx-auto" />
       </div>
-      <div className="flex-1 min-w-0 w-full max-w-xl">
-        <h2 className="text-xl font-bold">휴대폰 카메라로 QR 코드를 찍으면 투표용지가 열립니다</h2>
-        <label htmlFor="student-link" className="block font-semibold mt-6 mb-2">학생용 링크</label>
-        <input id="student-link" value={studentLink} readOnly onFocus={(e) => e.currentTarget.select()} className="field" />
-        <div className="flex flex-wrap gap-2 mt-3">
-          <button onClick={copyLink} className="btn-plain">링크 복사</button>
-          <a href={studentLink} target="_blank" rel="noreferrer" className="btn-plain">학생 화면 열어 보기</a>
+      <div className="flex-1 min-w-0 flex flex-col">
+        <div className={row}>
+          <h2 className="text-lg font-bold">교실 화면에 띄우기</h2>
+          <p className="text-muted mt-1 mb-3">학생이 휴대폰 카메라로 QR 코드를 찍으면 투표용지가 열립니다.</p>
+          <button onClick={onBigQr} className="btn-primary self-start">QR 코드 크게 보기</button>
+        </div>
+        <div className={row}>
+          <label htmlFor="student-link" className="text-lg font-bold">링크로 보내기</label>
+          <div className="flex gap-2 mt-3">
+            <input id="student-link" value={studentLink} readOnly onFocus={(e) => e.currentTarget.select()} className="field flex-1 min-w-0" />
+            <button onClick={copyLink} className="btn-plain shrink-0">링크 복사</button>
+          </div>
+        </div>
+        <div className={row}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div><h2 className="text-lg font-bold">미리 보기</h2><p className="text-muted mt-1">학생에게 보일 투표용지를 새 창에서 엽니다.</p></div>
+            <a href={studentLink} target="_blank" rel="noreferrer" className="btn-plain">학생 화면 열어 보기</a>
+          </div>
         </div>
       </div>
     </section>
