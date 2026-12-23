@@ -1353,7 +1353,7 @@ function StudentView(props: StudentViewProps) {
             <div className="mt-10 flex justify-center">
               <button
                 onClick={onSubmit}
-                className={`w-full sm:w-auto min-w-[200px] px-10 py-4.5 rounded-2xl font-bold text-lg text-white shadow-lg transition-all duration-300
+                className={`w-full sm:w-auto min-w-[200px] px-10 py-4 rounded-2xl font-bold text-lg text-white shadow-lg transition-all duration-300
                   ${(isClosed || isWorking) ? "bg-gray-400 opacity-50 cursor-not-allowed shadow-none" : "bg-[#10B981] hover:bg-[#059669] hover:shadow-xl active:scale-95"}
                 `}
                 disabled={isClosed || isWorking}
