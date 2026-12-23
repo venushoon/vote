@@ -63,7 +63,8 @@ function TeacherLogin() {
       <div className="paper w-full max-w-sm">
         <div className="px-6 py-9 text-center border-b-2 border-ink">
           <Stamp className="w-20 h-20 mx-auto text-stamp -rotate-[9deg]" />
-          <h1 className="font-title text-4xl font-bold mt-5">교실 투표</h1>
+          <h1 className="font-title text-4xl font-bold mt-5">우리의 선택</h1>
+          <p className="mt-2 text-lg text-muted">교실 투표</p>
         </div>
         <div className="px-6 py-6">
           <button onClick={login} disabled={busy} className="btn-primary w-full min-h-[54px] text-lg">
@@ -432,7 +433,7 @@ export default function App() {
     <div className="min-h-screen">
       <header className="bg-white border-b border-ink/30">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <span className="flex items-center gap-2.5 font-title font-bold text-xl"><Stamp className="w-7 h-7 text-stamp -rotate-[9deg]" />교실 투표</span>
+          <span className="flex items-center gap-2.5 font-title font-bold text-xl"><Stamp className="w-7 h-7 text-stamp -rotate-[9deg]" />우리의 선택</span>
           <span className="flex items-center gap-3 min-w-0">
             <span className="hidden sm:block text-sm text-muted truncate">{user?.email}</span>
             <button onClick={async () => { await Promise.race([saveNow(), new Promise((done) => setTimeout(done, 3000))]); openPoll(""); await signOutTeacher(); }} className="btn-text">로그아웃</button>
