@@ -1,61 +1,77 @@
-import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid,
   ResponsiveContainer, LabelList, Cell,
 } from "recharts";
 import QRCode from "react-qr-code";
-import { ref, onValue, set, update, runTransaction, remove } from "firebase/database";
-import type { DataSnapshot } from "firebase/database";
-import { db, ensureAuth } from "./firebase";
+import { equalTo, onValue, orderByChild, query, ref } from "firebase/database";
+import type { User } from "firebase/auth";
+import { db, isTeacher, signInStudent, signInTeacher, signOutTeacher, watchUser } from "./firebase";
+import {
+  castVote, choicesOf, clearVotes, createPoll, deadlinePassed, deletePollData, DEFAULT_DESC, exportPoll,
+  importPoll, isPollClosed, isResultOpen, NAME_MAX, patchPoll, removeVoterData, resetPoll, rosterNames,
+  saveRoster, tally, uuid,
+} from "./store";
+import type { AuthMode, Option, Poll, RawBallot, Roster, Visibility, Voter, VoteLimit } from "./store";
 
 /* ========= Types & utils ========= */
-type Visibility = "always" | "hidden" | "deadline";
-type AuthMode = "open" | "roster";
-type VoteLimit = 1 | 2;
-type Option = { id: string; label: string; votes: number };
-type Ballot = { ids: string[]; at: number; name?: string | null };
 type GraphDatum = { name: string; votes: number; _i: number };
+type VoterRow = { key: string; name: string; at: number; bid?: string; choices: string[] };
 
-const DEFAULT_DESC = "설명을 입력하세요. 예) 체험학습 장소를 골라요!";
 const LS_PID_KEY = "vote_last_pid";
-const ADMIN_PIN = import.meta.env.VITE_ADMIN_PIN;
-
-const uuid = () =>
-  (window.crypto as any)?.randomUUID?.() ||
-  `id-${Math.random().toString(36).slice(2)}-${Date.now()}`;
 
 const getView = (): "admin" | "student" =>
   location.hash === "#student" ? "student" : "admin";
 
-const pollPath = (pid: string) => `polls/${pid}`;
-
 const getPidFromURL = (): string => {
-  try { return new URL(location.href).searchParams.get("pid") || ""; }
-  catch { return ""; }
+  const pid = new URL(location.href).searchParams.get("pid") || "";
+  return /^[a-z0-9]{4,20}$/.test(pid) ? pid : "";
 };
 
-const defaultState = () => {
-  const opts: Option[] = [
-    { id: uuid(), label: "보기 1", votes: 0 },
-    { id: uuid(), label: "보기 2", votes: 0 },
-  ];
-  return {
-    title: "새로운 결정 투표",
-    desc: DEFAULT_DESC,
-    voteLimit: 1 as VoteLimit,
-    options: opts,
-    ballots: {} as Record<string, Ballot>,
-    anonymous: false,
-    visibilityMode: "always" as Visibility,
-    authMode: "open" as AuthMode,
-    voterList: [] as string[],
-    deadlineAt: null as number | null,
-    expectedVoters: 0,
-    manualClosed: false,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  };
+/** datetime-local 입력칸에 넣을 현지 시각 */
+const toLocalInput = (t: number | null): string => {
+  if (!t) return "";
+  const d = new Date(t);
+  return new Date(t - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 };
+
+/**
+ * 입력 중에는 서버 값이 들어와도 글자가 바뀌지 않게 하고,
+ * 잠시 멈추거나(delay) 칸을 벗어나면 저장한다. delay가 없으면 벗어날 때만 저장한다.
+ */
+function useDraft(value: string, commit: (v: string) => void, delay?: number) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const pending = useRef<(() => void) | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  const flush = useCallback(() => {
+    clearTimeout(timer.current);
+    const run = pending.current;
+    pending.current = null;
+    run?.();
+  }, []);
+  useEffect(() => flush, [flush]);
+  return {
+    value: draft ?? value,
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const v = e.target.value;
+      setDraft(v);
+      pending.current = () => commit(v);
+      clearTimeout(timer.current);
+      if (delay) timer.current = setTimeout(flush, delay);
+    },
+    onBlur: () => { flush(); setDraft(null); },
+  };
+}
+
+type DraftProps = { value: string; onCommit: (v: string) => void; delay?: number };
+function DraftInput({ value, onCommit, delay, ...rest }: DraftProps & Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "onBlur">) {
+  const draft = useDraft(value, onCommit, delay);
+  return <input {...rest} {...draft} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) e.currentTarget.blur(); }} />;
+}
+function DraftTextarea({ value, onCommit, delay, ...rest }: DraftProps & Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange" | "onBlur">) {
+  const draft = useDraft(value, onCommit, delay);
+  return <textarea {...rest} {...draft} />;
+}
 
 /* ========= Color palette for bars ========= */
 const COLORS = [
@@ -66,47 +82,33 @@ const COLORS = [
 /* ========= Interfaces ========= */
 interface AdminViewProps {
   currentPid: string;
-  allPolls: Record<string, any>;
+  poll: Poll | null;
+  allPolls: Record<string, Poll>;
+  counts: Record<string, number>;
+  now: number;
+  notice: string;
   switchPoll: (pid: string) => void;
-  createNewPoll: () => Promise<void>;
+  createNewPoll: () => Promise<boolean>;
   deletePoll: (pid: string) => Promise<void>;
-  togglePollStatus: (pid: string, isClosed: boolean) => Promise<void>;
-  desc: string;
-  setDesc: (v: string) => Promise<void>;
-  voteLimit: VoteLimit;
-  setVoteLimit: (v: VoteLimit) => Promise<void>;
+  togglePollStatus: (pid: string, poll: Poll) => Promise<void>;
+  patch: (fields: Record<string, unknown>) => void;
   options: Option[];
-  setOptionLabel: (id: string, label: string) => void;
-  addOption: () => Promise<void>;
-  removeOption: (id: string) => Promise<void>;
-  recountVotes: () => Promise<void>;
-  ballots: Record<string, Ballot>;
-  anonymous: boolean;
-  setAnonymous: (b: boolean) => Promise<void>;
-  visibilityMode: Visibility;
-  setVisibilityMode: (m: Visibility) => Promise<void>;
-  authMode: AuthMode;
-  setAuthMode: (m: AuthMode) => Promise<void>;
-  voterList: string[];
-  setVoterList: (list: string[]) => Promise<void>;
-  deadlineAt: number | null;
-  setDeadlineAt: (t: number | null) => Promise<void>;
+  addOption: () => void;
+  removeOption: (o: Option) => void;
+  emptyVotes: () => Promise<void>;
+  voterRows: VoterRow[];
+  votedCount: number;
+  roster: string[];
+  saveRosterText: (text: string) => void;
   totalVotes: number;
   graphData: GraphDatum[];
   isVisible: boolean;
-  expectedVotersText: string;
-  onExpectedChange: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
   isClosed: boolean;
-  closeNow: () => Promise<void>;
-  reopen: () => Promise<void>;
   saveHint: string;
-  saveToCloud: () => Promise<void>;
   studentLink: string;
   copyStudentLink: () => void;
-  showLink: boolean;
-  setShowLink: React.Dispatch<React.SetStateAction<boolean>>;
   resetAllToDefaults: () => Promise<void>;
-  removeVoter: (id: string) => Promise<void>;
+  removeVoter: (row: VoterRow) => Promise<void>;
   isWorking: boolean;
   setIsFullscreen: React.Dispatch<React.SetStateAction<boolean>>;
 }
@@ -118,27 +120,77 @@ interface StudentViewProps {
   anonymous: boolean;
   visibilityMode: Visibility;
   authMode: AuthMode;
-  voterList: string[];
   deadlineAt: number | null;
   isVisible: boolean;
-  voterName: string;
-  setVoterName: (v: string) => void;
-  selected: string[];
-  setSelected: React.Dispatch<React.SetStateAction<string[]>>;
-  submitVote: () => Promise<boolean>;
+  submitVote: (name: string, ids: string[]) => Promise<boolean>;
   totalVotes: number;
   graphData: GraphDatum[];
   isClosed: boolean;
-  pidReady: boolean;
   isWorking: boolean;
+}
+
+function CenterMessage({ children }: { children: React.ReactNode }) {
+  return <div className="min-h-screen grid place-items-center text-gray-500 font-sans px-6 text-center leading-relaxed">{children}</div>;
+}
+
+function TeacherLogin() {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const login = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await signInTeacher();
+    } catch (e: any) {
+      const code = String(e?.code ?? "");
+      if (code.includes("popup-blocked")) setError("팝업이 막혀 있습니다. 브라우저에서 팝업을 허용한 뒤 다시 눌러 주세요.");
+      else if (!code.includes("popup-closed") && !code.includes("cancelled-popup")) setError(`로그인하지 못했습니다. (${code || "알 수 없는 오류"})`);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-white to-gray-50 flex items-center justify-center px-4 font-sans">
+      <div className="bg-white p-6 sm:p-8 rounded-3xl shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-gray-100 flex flex-col gap-4 max-w-sm w-full">
+        <div className="flex items-center gap-3 mb-2">
+          <div className="h-12 w-12 rounded-2xl bg-indigo-600 text-white grid place-items-center font-bold shadow-md">V</div>
+          <h1 className="text-2xl font-extrabold text-gray-800 tracking-tight">교실 투표</h1>
+        </div>
+        <p className="text-sm text-gray-500 leading-relaxed">선생님은 구글 계정으로 로그인하세요. 학생은 선생님이 보여 주는 QR 코드나 링크로 들어오면 됩니다.</p>
+        <button onClick={login} disabled={busy} className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white p-4 rounded-2xl font-bold shadow-md mt-2 transition-all active:scale-[0.98]">
+          {busy ? "로그인 중…" : "Google 계정으로 로그인"}
+        </button>
+        {error && <p role="alert" className="text-sm font-semibold text-rose-600">{error}</p>}
+      </div>
+    </div>
+  );
 }
 
 /* ========= App ========= */
 export default function App() {
   const [viewMode, setViewMode] = useState<"admin" | "student">(getView());
-  const [adminAuthed, setAdminAuthed] = useState(!ADMIN_PIN); 
-  const [pinInput, setPinInput] = useState("");
+  const [user, setUser] = useState<User | null | undefined>(undefined);
+  const [authError, setAuthError] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isWorking, setIsWorking] = useState(false);
+  const [saveHint, setSaveHint] = useState("");
+  const [notice, setNotice] = useState("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [pollId, setPollId] = useState(getPidFromURL);
+  const [loaded, setLoaded] = useState<{ pid: string; data: Poll | null }>({ pid: "", data: null });
+  // undefined: 불러오는 중, null: 없는 방. 방을 바꾼 직후 이전 방의 내용이 섞이지 않게 pid를 함께 확인한다
+  const poll = loaded.pid === pollId ? loaded.data : undefined;
+  const [votedCount, setVotedCount] = useState(0);
+  const [ballots, setBallots] = useState<Record<string, RawBallot>>({});
+  const [voters, setVoters] = useState<Record<string, Voter>>({});
+  const [roster, setRoster] = useState<Roster>({});
+  const [allPolls, setAllPolls] = useState<Record<string, Poll>>({});
+  const [counts, setCounts] = useState<Record<string, number>>({});
+
+  const isAdmin = viewMode === "admin";
+  const uid = user?.uid ?? "";
+  const teacher = isTeacher(user ?? null);
 
   useEffect(() => {
     const onHash = () => setViewMode(getView());
@@ -146,555 +198,303 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const [isBooting, setIsBooting] = useState(true);
-  const [isWorking, setIsWorking] = useState(false);
-
-  const [pollId, setPollId] = useState<string>("");
-  const [allPolls, setAllPolls] = useState<Record<string, any>>({});
-
-  const [title, setTitle] = useState("우리 반 결정 투표");
-  const [desc, setDesc] = useState(DEFAULT_DESC);
-  const [voteLimit, setVoteLimit] = useState<VoteLimit>(1);
-  const [options, setOptions] = useState<Option[]>([]);
-  const [ballots, setBallots] = useState<Record<string, Ballot>>({});
-  const [anonymous, setAnonymous] = useState(false);
-  const [visibilityMode, setVisibilityMode] = useState<Visibility>("always");
-  const [authMode, setAuthMode] = useState<AuthMode>("open");
-  const [voterList, setVoterList] = useState<string[]>([]);
-  const [deadlineAt, setDeadlineAt] = useState<number | null>(null);
-  const [expectedVoters, setExpectedVoters] = useState(0);
-  const [expectedVotersText, setExpectedVotersText] = useState("0");
-  const [manualClosed, setManualClosed] = useState(false);
-
-  const [saveHint, setSaveHint] = useState("");
-  const [linkVersion, setLinkVersion] = useState(0);
-  const [showLink, setShowLink] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  /* ---------- Timer for real-time deadline check ---------- */
-  const [now, setNow] = useState(Date.now());
+  /* ---------- 로그인 ---------- */
+  useEffect(() => watchUser(setUser), []);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 10000); 
+    if (isAdmin || user !== null) return;
+    signInStudent().catch((e) => { console.error(e); setAuthError(true); });
+  }, [isAdmin, user]);
+
+  /* ---------- 서버 시각 (기기 시계가 틀려도 마감 시각을 맞춘다) ---------- */
+  const [offset, setOffset] = useState(0);
+  const [clock, setClock] = useState(Date.now());
+  const now = clock + offset;
+  useEffect(() => onValue(ref(db, ".info/serverTimeOffset"), (s) => setOffset(s.val() || 0)), []);
+  useEffect(() => {
+    const timer = setInterval(() => setClock(Date.now()), 10000);
     return () => clearInterval(timer);
   }, []);
+  const deadlineAt = poll?.deadlineAt ?? null;
+  useEffect(() => {
+    if (!deadlineAt) return;
+    const wait = deadlineAt - (Date.now() + offset) + 200;
+    if (wait <= 0 || wait > 86400000) return;
+    const timer = setTimeout(() => setClock(Date.now()), wait);
+    return () => clearTimeout(timer);
+  }, [deadlineAt, offset]);
 
-  /* ---------- pid helpers ---------- */
-  const setPidEverywhere = useCallback((pid: string) => {
-    if (!pid) return;
+  /* ---------- 방 선택 ---------- */
+  const openPoll = useCallback((pid: string) => {
     setPollId(pid);
-    localStorage.setItem(LS_PID_KEY, pid);
+    if (pid) localStorage.setItem(LS_PID_KEY, pid);
+    else localStorage.removeItem(LS_PID_KEY);
     const u = new URL(location.href);
-    u.searchParams.set("pid", pid);
+    if (pid) u.searchParams.set("pid", pid);
+    else u.searchParams.delete("pid");
     history.replaceState({}, "", u.toString());
   }, []);
 
   useEffect(() => {
-    if (viewMode === "admin" && adminAuthed) {
-      const unsub = onValue(ref(db, "polls"), (snap) => {
-        setAllPolls(snap.val() || {});
-      });
-      return () => unsub();
+    if (isAdmin && teacher && !pollId) {
+      const last = localStorage.getItem(LS_PID_KEY);
+      if (last) openPoll(last);
     }
-  }, [viewMode, adminAuthed]);
+    // 로그인 직후 한 번만 마지막 방을 연다
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, teacher]);
 
   useEffect(() => {
-    async function boot() {
-      await ensureAuth();
-      const initPid = getPidFromURL() || localStorage.getItem(LS_PID_KEY);
-      if (initPid) {
-        setPidEverywhere(initPid);
-      } else {
-        const newPid = Math.random().toString(36).slice(2, 8);
-        await set(ref(db, pollPath(newPid)), defaultState());
-        setPidEverywhere(newPid);
-      }
-    }
-    boot();
-  }, [setPidEverywhere]);
-
-  useEffect(() => {
+    setVotedCount(0);
+    setLoaded({ pid: "", data: null });
     if (!pollId) return;
-    const unsub = onValue(
-      ref(db, pollPath(pollId)),
-      (snap: DataSnapshot) => {
-        const data = snap.val();
-        if (!data) return;
-        setTitle(data.title ?? "우리 반 결정 투표");
-        setDesc(data.desc ?? DEFAULT_DESC);
-        setVoteLimit((data.voteLimit as VoteLimit) ?? 1);
-        setOptions(Array.isArray(data.options) ? data.options : []);
-        setBallots(data.ballots ?? {});
-        setAnonymous(!!data.anonymous);
-        setVisibilityMode((data.visibilityMode as Visibility) ?? "always");
-        setAuthMode((data.authMode as AuthMode) ?? "open");
-        setVoterList(Array.isArray(data.voterList) ? data.voterList : []);
-        setDeadlineAt(data.deadlineAt ?? null);
-        const ev = Number(data.expectedVoters ?? 0);
-        const evSafe = isNaN(ev) ? 0 : ev;
-        setExpectedVoters(evSafe);
-        setExpectedVotersText(String(evSafe));
-        setManualClosed(!!data.manualClosed);
-        setIsBooting(false);
-      },
-      (err) => {
-        console.error("구독 실패:", err);
-        setIsBooting(false);
-      }
-    );
-    return () => unsub();
+    const stopPoll = onValue(ref(db, `polls/${pollId}`),
+      (s) => setLoaded({ pid: pollId, data: s.val() }),
+      () => setLoaded({ pid: pollId, data: null }));
+    const stopCount = onValue(ref(db, `counts/${pollId}`), (s) => setVotedCount(s.val() || 0));
+    return () => { stopPoll(); stopCount(); };
   }, [pollId]);
 
-  /* ---------- Dashboard Control Functions ---------- */
-  const createNewPoll = async () => {
-    setIsWorking(true);
-    const newPid = Math.random().toString(36).slice(2, 8);
-    await set(ref(db, pollPath(newPid)), defaultState());
-    setPidEverywhere(newPid);
-    setLinkVersion((v) => v + 1);
-    setIsWorking(false);
-  };
+  const isOwner = teacher && !!poll && poll.ownerUid === uid;
 
-  const switchPoll = (pid: string) => {
-    setPidEverywhere(pid);
-    setLinkVersion((v) => v + 1);
-  };
+  // 지워졌거나 내 방이 아니면 목록으로 돌아간다
+  useEffect(() => {
+    if (!isAdmin || !teacher || !pollId || poll === undefined || isOwner) return;
+    setNotice(poll ? "이 방은 지금 로그인한 계정으로 만든 방이 아닙니다." : "삭제되었거나 없는 방입니다.");
+    openPoll("");
+  }, [isAdmin, teacher, pollId, poll, isOwner, openPoll]);
 
-  const deletePoll = async (pid: string) => {
-    if (!confirm("정말 이 투표를 완전히 삭제하시겠습니까?\n(데이터 복구 불가)")) return;
-    setIsWorking(true);
-    await remove(ref(db, pollPath(pid)));
-    if (pid === pollId) {
-      await createNewPoll();
-    }
-    setIsWorking(false);
-  };
+  useEffect(() => {
+    if (!isAdmin || !teacher) { setAllPolls({}); return; }
+    return onValue(
+      query(ref(db, "polls"), orderByChild("ownerUid"), equalTo(uid)),
+      (s) => setAllPolls(s.val() || {}),
+      (e) => { console.error(e); setNotice("투표 목록을 불러오지 못했습니다."); }
+    );
+  }, [isAdmin, teacher, uid]);
 
-  const togglePollStatus = async (pid: string, isClosed: boolean) => {
-    await update(ref(db, pollPath(pid)), { manualClosed: !isClosed, updatedAt: Date.now() });
-  };
+  const pollIds = Object.keys(allPolls).sort().join(",");
+  useEffect(() => {
+    if (!pollIds) return;
+    const stops = pollIds.split(",").map((pid) =>
+      onValue(ref(db, `counts/${pid}`), (s) => setCounts((c) => ({ ...c, [pid]: s.val() || 0 })))
+    );
+    return () => stops.forEach((stop) => stop());
+  }, [pollIds]);
 
-  const patchPoll = async (fields: Partial<any>) => {
-    if (!pollId) return;
-    await ensureAuth();
-    await update(ref(db, pollPath(pollId)), { ...fields, updatedAt: Date.now() });
-  };
+  /* ---------- 투표 상태 ---------- */
+  const isClosed = !!poll && isPollClosed(poll, votedCount, now);
+  const isVisibleStudent = !!poll && isResultOpen(poll, votedCount, now);
+  const isVisibleAdmin = poll?.visibilityMode === "hidden" || isVisibleStudent;
 
-  /* ---------- derived ---------- */
-  const totalVotes = useMemo(
-    () => options.reduce((a: number, b: Option) => a + (b?.votes ?? 0), 0),
-    [options]
-  );
-  const votedCount = useMemo(() => Object.keys(ballots).length, [ballots]);
-  const autoClosed = useMemo(
-    () => expectedVoters > 0 && votedCount >= expectedVoters,
-    [expectedVoters, votedCount]
-  );
-  const isClosed = manualClosed || autoClosed;
+  const canReadBallots = isAdmin ? isOwner : isVisibleStudent;
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    setBallots({});
+    if (!pollId || !canReadBallots) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const stop = onValue(ref(db, `ballots/${pollId}`), (s) => setBallots(s.val() || {}), () => {
+      // 공개로 바뀌는 순간과 서버 시각이 조금 어긋나면 거절될 수 있어 다시 시도한다
+      timer = setTimeout(() => setRetry((n) => n + 1), 3000);
+    });
+    return () => { stop(); clearTimeout(timer); };
+  }, [pollId, canReadBallots, retry]);
 
-  const baseVisible = useMemo(() => {
-    if (visibilityMode === "always") return true;
-    if (visibilityMode === "hidden") return false;
-    if (!deadlineAt) return false;
-    return now >= deadlineAt;
-  }, [visibilityMode, deadlineAt, now]);
+  useEffect(() => {
+    setVoters({});
+    setRoster({});
+    if (!isAdmin || !isOwner || !pollId) return;
+    const stopVoters = onValue(ref(db, `voters/${pollId}`), (s) => setVoters(s.val() || {}), console.error);
+    const stopRoster = onValue(ref(db, `rosters/${pollId}`), (s) => setRoster(s.val() || {}), console.error);
+    return () => { stopVoters(); stopRoster(); };
+  }, [isAdmin, isOwner, pollId]);
 
-  const isVisibleAdmin = visibilityMode === "hidden" ? true : baseVisible;
-  const isVisibleStudent = baseVisible;
-
+  const options = useMemo(() => tally(poll ?? null, ballots), [poll, ballots]);
+  const totalVotes = useMemo(() => options.reduce((a, o) => a + o.votes, 0), [options]);
   const graphData: GraphDatum[] = useMemo(
-    () => options.map((o: Option, idx) => ({ name: o.label, votes: o.votes, _i: idx })),
+    () => options.map((o, idx) => ({ name: o.label, votes: o.votes, _i: idx })),
     [options]
   );
+  const voterRows: VoterRow[] = useMemo(() => {
+    const label = (id: string) => poll?.options?.[id]?.label ?? "(삭제된 보기)";
+    return Object.entries(voters)
+      .map(([key, v]) => ({
+        key, name: v.name || "익명 투표자", at: v.at, bid: v.bid,
+        choices: v.bid ? choicesOf(ballots[v.bid]).map(label) : [],
+      }))
+      .sort((a, b) => a.at - b.at);
+  }, [voters, ballots, poll]);
 
-  /* ---------- student link / QR ---------- */
+  const title = poll?.title ?? "교실 투표";
+  const desc = poll?.desc ?? "";
+  const expectedVoters = poll?.expectedVoters ?? 0;
+
   const studentLink = useMemo(() => {
-    const u = new URL(location.href);
-    if (pollId) u.searchParams.set("pid", pollId);
+    const u = new URL(location.origin + location.pathname);
+    u.searchParams.set("pid", pollId);
     u.hash = "#student";
-    u.searchParams.set("v", String(linkVersion));
     return u.toString();
-  }, [pollId, linkVersion]);
+  }, [pollId]);
 
-  const copyStudentLink = () =>
-    navigator.clipboard.writeText(studentLink).then(() => {
-      setSaveHint("학생용 링크를 복사했어요.");
-      setTimeout(() => setSaveHint(""), 3000);
-    });
+  /* ---------- 저장 ---------- */
+  const hintTimer = useRef<ReturnType<typeof setTimeout>>();
+  const hint = (msg: string) => {
+    setSaveHint(msg);
+    clearTimeout(hintTimer.current);
+    hintTimer.current = setTimeout(() => setSaveHint(""), 4000);
+  };
 
-  /* ---------- save / mutate ---------- */
-  const saveToCloud = async () => {
+  /** 저장 작업을 실행하고 성공 여부를 돌려준다. */
+  const run = async (work: () => Promise<unknown>, done: string, failed: string): Promise<boolean> => {
+    setIsWorking(true);
     try {
-      setIsWorking(true);
-      await ensureAuth();
-      await update(ref(db, pollPath(pollId)), {
-        title, desc, voteLimit, options, anonymous,
-        visibilityMode, authMode, voterList, deadlineAt, expectedVoters, manualClosed,
-        updatedAt: Date.now(),
-      });
-      setLinkVersion((v) => v + 1);
-      setSaveHint("저장됨 (QR/링크 반영)");
-      setTimeout(() => setSaveHint(""), 3000);
+      await work();
+      if (done) hint(done);
+      return true;
     } catch (e) {
       console.error(e);
-      alert("저장 중 문제가 발생했습니다.");
-    } finally {
-      setIsWorking(false);
-    }
-  };
-
-  const addOption = async () => {
-    try {
-      setIsWorking(true);
-      await ensureAuth();
-      await runTransaction(ref(db, pollPath(pollId)), (data: any) => {
-        const d = data || defaultState();
-        const current: Option[] = Array.isArray(d.options) ? d.options : [];
-        const nextIndex = current.length + 1;
-        const newItem: Option = { id: uuid(), label: `보기 ${nextIndex}`, votes: 0 };
-        const next: Option[] = [...current, newItem];
-        return { ...d, options: next, updatedAt: Date.now() };
-      });
-      setSaveHint("옵션을 추가했어요.");
-      setLinkVersion((v) => v + 1);
-    } catch (e) {
-      console.error(e);
-      alert("옵션 추가 중 문제가 발생했습니다.");
-    } finally {
-      setIsWorking(false);
-    }
-  };
-
-  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const setOptionLabel = (id: string, label: string) => {
-    setOptions((prev: Option[]) => {
-      const next = prev.map((o: Option) => (o.id === id ? { ...o, label } : o));
-      if (debounceTimer.current) clearTimeout(debounceTimer.current);
-      debounceTimer.current = setTimeout(() => {
-        void patchPoll({ options: next });
-      }, 500); 
-      return next;
-    });
-  };
-
-  const removeOption = async (id: string) => {
-    try {
-      setIsWorking(true);
-      await ensureAuth();
-      await runTransaction(ref(db, pollPath(pollId)), (data: any) => {
-        if (!data) return data;
-        const current: Option[] = Array.isArray(data.options) ? data.options : [];
-        const next: Option[] = current.filter((o: Option) => o.id !== id);
-
-        const ballotsObj = data.ballots || {};
-        const newBallots: Record<string, Ballot> = {};
-        Object.entries(ballotsObj).forEach(([k, info]) => {
-          const b = info as Ballot;
-          newBallots[k] = { ...b, ids: (b.ids || []).filter((x) => x !== id) };
-        });
-
-        const countMap: Record<string, number> = {};
-        next.forEach((o: Option) => (countMap[o.id] = 0));
-        Object.values(newBallots).forEach((b) =>
-          (b.ids || []).forEach((oid) => (countMap[oid] = (countMap[oid] || 0) + 1))
-        );
-
-        const fixedOptions: Option[] = next.map((o: Option) => ({ ...o, votes: countMap[o.id] || 0 }));
-        return { ...data, options: fixedOptions, ballots: newBallots, updatedAt: Date.now() };
-      });
-      setSaveHint("옵션을 삭제했어요.");
-      setLinkVersion((v) => v + 1);
-    } catch (e) {
-      console.error(e);
-      alert("옵션 삭제 중 문제가 발생했습니다.");
-    } finally {
-      setIsWorking(false);
-    }
-  };
-
-  const recountVotes = async () => {
-    try {
-      setIsWorking(true);
-      await ensureAuth();
-      await runTransaction(ref(db, pollPath(pollId)), (data: any) => {
-        if (!data) return data;
-        const opts: Option[] = data.options || [];
-        const ballotsObj = data.ballots || {};
-        const countMap: Record<string, number> = {};
-        opts.forEach((o: Option) => (countMap[o.id] = 0));
-        Object.values(ballotsObj).forEach((b: any) =>
-          (b.ids || []).forEach((oid: string) => (countMap[oid] = (countMap[oid] || 0) + 1))
-        );
-        const fixed: Option[] = opts.map((o: Option) => ({ ...o, votes: countMap[o.id] || 0 }));
-        return { ...data, options: fixed, updatedAt: Date.now() };
-      });
-      setSaveHint("표를 재계산했어요.");
-    } catch (e) {
-      console.error(e);
-      alert("재계산 중 오류가 발생했습니다.");
-    } finally {
-      setIsWorking(false);
-    }
-  };
-
-  /* ---------- vote submit ---------- */
-  const [voterName, setVoterName] = useState("");
-  const [selected, setSelected] = useState<string[]>([]);
-
-  const getStudentKey = (pid: string, isAnonymous: boolean, authMode: AuthMode, voterNameInput: string): string => {
-    if (authMode === "roster") {
-      return `roster_${voterNameInput.trim()}`;
-    }
-    if (isAnonymous) {
-      const keyName = `vote_device_token_${pid || "temp"}`;
-      let key: string = localStorage.getItem(keyName) || "";
-      if (!key) {
-        key = uuid();
-        localStorage.setItem(keyName, key);
-      }
-      return key;
-    }
-    return voterNameInput.trim();
-  };
-
-  const submitVote = async (): Promise<boolean> => {
-    try {
-      setIsWorking(true);
-      await ensureAuth();
-      
-      const vName = voterName.trim();
-      if (authMode === "roster" || !anonymous) {
-        if (!vName) { alert("이름/번호를 입력하세요."); return false; }
-      }
-      
-      if (authMode === "roster" && !voterList.includes(vName)) {
-        alert("선생님이 등록하신 명단에 없는 이름(번호)입니다.\n정확하게 입력했는지 확인해주세요.");
-        return false;
-      }
-
-      if (selected.length === 0) { alert("선택한 보기가 없습니다."); return false; }
-
-      const key = getStudentKey(pollId, anonymous, authMode, vName);
-
-      const res = await runTransaction(ref(db, pollPath(pollId)), (data: any) => {
-        if (!data) return data;
-        if (data.manualClosed || (data.expectedVoters > 0 && Object.keys(data.ballots || {}).length >= data.expectedVoters)) {
-          return; 
-        }
-        const ballotsObj = data.ballots || {};
-        if (ballotsObj[key]) return data; 
-
-        if (data.authMode === 'roster') {
-           const alreadyVoted = Object.values(ballotsObj).some((b: any) => b.name === vName || b.originalName === vName);
-           if (alreadyVoted) return data;
-        }
-
-        const ids = selected.slice(0, data.voteLimit || 1);
-        const nowMs = Date.now();
-
-        ballotsObj[key] = {
-          ids,
-          at: nowMs,
-          name: data.anonymous ? null : vName,
-          originalName: vName 
-        };
-
-        const opts: Option[] = (data.options || []).map((o: Option) => ({ ...o }));
-        ids.forEach((oid: string) => {
-          const idx = opts.findIndex((o: Option) => o.id === oid);
-          if (idx >= 0) opts[idx].votes = (opts[idx].votes || 0) + 1;
-        });
-
-        return { ...data, ballots: ballotsObj, options: opts, updatedAt: Date.now() };
-      });
-
-      if ((res as any)?.committed) {
-        setVoterName("");
-        setSelected([]);
-        return true;
-      } else {
-        alert("이미 투표를 완료했거나 마감되었습니다.");
-        return false;
-      }
-    } catch (e) {
-      console.error(e);
-      alert("제출 중 오류가 발생했습니다.");
+      alert(failed);
       return false;
     } finally {
       setIsWorking(false);
     }
   };
 
-  /* ---------- remove voter ---------- */
-  const removeVoter = async (id: string) => {
-    try {
-      if (!confirm(`이 투표 내역을 삭제할까요?\n(명단 기반일 경우 해당 학생은 다시 투표 가능해집니다)`)) return;
-      setIsWorking(true);
-      await ensureAuth();
-      await runTransaction(ref(db, pollPath(pollId)), (data: any) => {
-        if (!data) return data;
-        const ballotsObj = { ...(data.ballots || {}) };
-        const info = ballotsObj[id] as Ballot | undefined;
-        if (!info) return data;
-        delete ballotsObj[id];
-
-        const opts: Option[] = (data.options || []).map((o: Option) => ({ ...o }));
-        (info.ids || []).forEach((oid: string) => {
-          const idx = opts.findIndex((o: Option) => o.id === oid);
-          if (idx >= 0) opts[idx].votes = Math.max(0, (opts[idx].votes || 0) - 1);
-        });
-
-        return { ...data, ballots: ballotsObj, options: opts, updatedAt: Date.now() };
-      });
-    } catch (e) {
-      console.error(e);
-      alert("투표 삭제 중 오류가 발생했습니다.");
-    } finally {
-      setIsWorking(false);
-    }
+  const patch = (fields: Record<string, unknown>) => {
+    if (!pollId) return;
+    patchPoll(pollId, fields).catch((e) => { console.error(e); alert("저장하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요."); });
   };
 
-  /* ---------- reset to defaults ---------- */
+  const copyStudentLink = () => {
+    navigator.clipboard.writeText(studentLink).then(
+      () => hint("학생용 링크를 복사했어요."),
+      () => alert("복사하지 못했습니다. 주소를 직접 선택해 복사해 주세요.")
+    );
+  };
+
+  const switchPoll = (pid: string) => { setNotice(""); openPoll(pid); };
+
+  const createNewPoll = () =>
+    run(async () => { const pid = await createPoll(uid); setNotice(""); openPoll(pid); }, "", "새 투표 방을 만들지 못했습니다.");
+
+  const deletePoll = async (pid: string) => {
+    if (!confirm("정말 이 투표를 완전히 삭제하시겠습니까?\n(데이터 복구 불가)")) return;
+    await run(async () => {
+      if (pid === pollId) openPoll("");
+      await deletePollData(pid);
+    }, "", "투표를 삭제하지 못했습니다.");
+  };
+
+  const togglePollStatus = async (pid: string, target: Poll) => {
+    const count = pid === pollId ? votedCount : counts[pid] ?? 0;
+    if (!isPollClosed(target, count, now)) {
+      await run(() => patchPoll(pid, { manualClosed: true }), "투표를 마감했어요.", "마감하지 못했습니다.");
+      return;
+    }
+    // 시각이나 인원수로 마감된 방은 그 조건도 풀어야 다시 열린다
+    const fields: Record<string, unknown> = { manualClosed: false };
+    const cleared: string[] = [];
+    if (deadlinePassed(target, now)) { fields.deadlineAt = null; cleared.push("마감 시각"); }
+    if ((target.expectedVoters ?? 0) > 0 && count >= (target.expectedVoters ?? 0)) { fields.expectedVoters = 0; cleared.push("자동마감 인원"); }
+    await run(() => patchPoll(pid, fields), `투표를 다시 열었어요.${cleared.length ? ` (${cleared.join(", ")} 해제)` : ""}`, "다시 열지 못했습니다.");
+  };
+
+  const addOption = () => {
+    const order = Math.max(-1, ...Object.values(poll?.options ?? {}).map((o) => o.order)) + 1;
+    patch({ [`options/${uuid()}`]: { label: `보기 ${options.length + 1}`, order } });
+  };
+
+  const removeOption = (o: Option) => {
+    if (options.length <= 1) { alert("보기는 하나 이상 있어야 합니다."); return; }
+    if (o.votes > 0 && !confirm(`"${o.label}"에 ${o.votes}표가 있습니다. 삭제하면 이 표는 결과에서 빠집니다. 삭제할까요?`)) return;
+    patch({ [`options/${o.id}`]: null });
+  };
+
+  const saveRosterText = (text: string) => {
+    if (!pollId) return;
+    saveRoster(pollId, text.split(/[\n,]+/)).then(
+      (dup) => { if (dup.length) alert(`같은 이름이 있어 한 명만 등록했습니다: ${dup.join(", ")}\n"김민준A, 김민준B"처럼 구분해 적어 주세요.`); },
+      (e) => { console.error(e); alert("명단을 저장하지 못했습니다."); }
+    );
+  };
+
+  const emptyVotes = async () => {
+    if (!confirm("투표 기록만 모두 지울까요? 제목, 보기, 명단은 그대로 둡니다.\n(복구 불가)")) return;
+    await run(() => clearVotes(pollId), "투표 기록을 비웠어요.", "투표 기록을 비우지 못했습니다.");
+  };
+
   const resetAllToDefaults = async () => {
+    if (!confirm("현재 방의 모든 설정, 명단, 결과를 기본값으로 초기화할까요?\n(복구 불가)")) return;
+    await run(() => resetPoll(pollId, uid), "기본값으로 초기화했어요.", "초기화 중 오류가 발생했습니다.");
+  };
+
+  const removeVoter = async (row: VoterRow) => {
+    if (!row.bid || !confirm(`${row.name}의 투표를 삭제할까요?\n(삭제하면 다시 투표할 수 있습니다)`)) return;
+    await run(() => removeVoterData(pollId, row.key, row.bid!), "투표를 삭제했어요.", "투표 삭제 중 오류가 발생했습니다.");
+  };
+
+  const submitVote = async (name: string, ids: string[]): Promise<boolean> => {
+    if (!poll) return false;
+    setIsWorking(true);
     try {
-      if (!confirm("현재 방의 모든 설정과 결과를 기본값으로 초기화할까요?")) return;
-      setIsWorking(true);
-      await ensureAuth();
-      await set(ref(db, pollPath(pollId)), defaultState());
-      setSaveHint("기본값으로 초기화됨");
+      const result = await castVote(pollId, poll, uid, name, ids);
+      if (result === "ok") return true;
+      if (result === "not-in-roster") alert("선생님이 등록하신 명단에 없는 이름(번호)입니다.\n정확하게 입력했는지 확인해 주세요.");
+      else if (result === "already") alert(poll.anonymous && poll.authMode !== "roster"
+        ? "이 기기에서 이미 투표했습니다."
+        : "이 이름(번호)으로 이미 투표했습니다. 이번 투표는 저장되지 않았습니다.\n본인이 투표한 적이 없다면 선생님께 말씀드리세요.");
+      else alert("투표가 마감되었거나 설정이 바뀌어 저장되지 않았습니다. 화면을 확인하고 다시 시도해 주세요.");
+      return false;
     } catch (e) {
       console.error(e);
-      alert("초기화 중 오류가 발생했습니다.");
+      alert("제출 중 오류가 발생했습니다. 다시 시도해 주세요.");
+      return false;
     } finally {
       setIsWorking(false);
     }
   };
 
-  /* ---------- close / reopen ---------- */
-  const closeNow = async () => {
-    await ensureAuth();
-    await update(ref(db, pollPath(pollId)), { manualClosed: true, updatedAt: Date.now() });
-  };
-  const reopen = async () => {
-    await ensureAuth();
-    await update(ref(db, pollPath(pollId)), { manualClosed: false, updatedAt: Date.now() });
-  };
-
-  /* ---------- JSON / CSV / load ---------- */
-  const download = (filename: string, text: string, mime = "application/json") => {
-    const blob = new Blob([text], { type: `${mime};charset=utf-8` });
-    const url = URL.createObjectURL(blob);
+  /* ---------- JSON / CSV ---------- */
+  const download = (filename: string, text: string, mime: string) => {
+    const url = URL.createObjectURL(new Blob([text], { type: `${mime};charset=utf-8` }));
     const a = document.createElement("a");
     a.href = url; a.download = filename; a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+  const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 
   const saveJSON = () => {
-    const payload = JSON.stringify(
-      {
-        title, desc, voteLimit, options, ballots,
-        anonymous, visibilityMode, authMode, voterList, deadlineAt,
-        expectedVoters, manualClosed, pollId: pollId,
-      },
-      null, 2
-    );
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    download(`vote-result-${stamp}.json`, payload, "application/json");
-    setSaveHint("JSON으로 저장했어요.");
+    if (!poll) return;
+    download(`vote-result-${stamp()}.json`, JSON.stringify(exportPoll(pollId, poll, roster, voters, ballots), null, 2), "application/json");
+    hint("JSON으로 저장했어요.");
   };
 
   const saveCSV = () => {
-    const head = "option,votes\n";
-    const rows = options.map((o: Option) => `${escapeCSV(o.label)},${o.votes}`).join("\n");
-    const csv = head + rows;
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    download(`vote-summary-${stamp}.csv`, csv, "text/csv");
-    setSaveHint("CSV 요약을 저장했어요.");
+    const cell = (s: string) => (/[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+    const rows = [["보기", "득표수"], ...options.map((o) => [o.label, String(o.votes)])];
+    // 맨 앞의 BOM이 있어야 엑셀에서 한글이 깨지지 않는다
+    download(`vote-summary-${stamp()}.csv`, "\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n"), "text/csv");
+    hint("CSV 요약을 저장했어요.");
   };
 
-  const escapeCSV = (s: string) => {
-    if (s == null) return "";
-    const needs = /[",\n]/.test(s);
-    const out = String(s).replace(/"/g, '""');
-    return needs ? `"${out}"` : out;
-  };
-
-  const loadFromFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const loadFromFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      try {
-        const data = JSON.parse(String(ev.target?.result || "{}"));
-        if (typeof data.title === "string") setTitle(data.title);
-        if (typeof data.desc === "string") setDesc(data.desc);
-        if (data.voteLimit === 1 || data.voteLimit === 2) setVoteLimit(data.voteLimit as VoteLimit);
-        if (Array.isArray(data.options)) setOptions(data.options as Option[]);
-        if (data.ballots && typeof data.ballots === "object") setBallots(data.ballots as Record<string, Ballot>);
-        if (typeof data.anonymous === "boolean") setAnonymous(data.anonymous);
-        if (data.visibilityMode) setVisibilityMode(data.visibilityMode as Visibility);
-        if (data.authMode) setAuthMode(data.authMode as AuthMode);
-        if (Array.isArray(data.voterList)) setVoterList(data.voterList as string[]);
-        setDeadlineAt(data.deadlineAt ?? null);
-
-        const evNum = Number(data.expectedVoters ?? 0);
-        const evSafe = isNaN(evNum) ? 0 : evNum;
-        setExpectedVoters(evSafe);
-        setExpectedVotersText(String(evSafe));
-        setManualClosed(!!data.manualClosed);
-
-        void patchPoll({
-          title: data.title, desc: data.desc, voteLimit: data.voteLimit, options: data.options,
-          ballots: data.ballots, anonymous: data.anonymous, visibilityMode: data.visibilityMode,
-          authMode: data.authMode || "open", voterList: data.voterList || [],
-          deadlineAt: data.deadlineAt ?? null, expectedVoters: evSafe, manualClosed: !!data.manualClosed,
-        });
-        setLinkVersion((v) => v + 1);
-        setSaveHint("JSON에서 불러왔어요.");
-      } catch {
-        alert("불러오기에 실패했어요. JSON 형식을 확인하세요.");
-      }
-    };
-    reader.readAsText(file, "utf-8");
     e.target.value = "";
+    if (!file || !poll) return;
+    if (!confirm("현재 방의 설정, 명단, 투표 결과를 파일 내용으로 바꿀까요?")) return;
+    await run(async () => importPoll(pollId, poll, JSON.parse(await file.text())), "JSON에서 불러왔어요.", "불러오지 못했어요. 이 앱에서 저장한 JSON 파일인지 확인하세요.");
   };
 
-  if (isBooting || !pollId) {
-    return <div className="min-h-screen grid place-items-center text-gray-500 font-sans">초기화 중입니다…</div>;
-  }
-
-  if (viewMode === "admin" && !adminAuthed) {
-    return (
-      <div className="min-h-screen bg-gradient-to-b from-white to-gray-50 flex items-center justify-center px-4 font-sans">
-        <form 
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (pinInput === ADMIN_PIN) setAdminAuthed(true);
-            else alert("비밀번호가 일치하지 않습니다.");
-          }} 
-          className="bg-white p-6 sm:p-8 rounded-3xl shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-gray-100 flex flex-col gap-4 max-w-sm w-full"
-        >
-          <div className="flex items-center gap-3 mb-2">
-            <div className="h-12 w-12 rounded-2xl bg-indigo-600 text-white grid place-items-center font-bold shadow-md">V</div>
-            <h2 className="text-2xl font-extrabold text-gray-800 tracking-tight">관리자 접속</h2>
-          </div>
-          <p className="text-sm text-gray-500">설정된 관리자 비밀번호(PIN)를 입력하세요.</p>
-          <input 
-            type="password" 
-            placeholder="비밀번호 입력" 
-            value={pinInput}
-            onChange={(e) => setPinInput(e.target.value)}
-            className="border border-gray-200 p-4 rounded-2xl outline-none focus:ring-2 focus:ring-indigo-500 text-base bg-gray-50 focus:bg-white transition-colors"
-          />
-          <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white p-4 rounded-2xl font-bold shadow-md mt-2 transition-all active:scale-[0.98]">
-            인증하기
-          </button>
-        </form>
-      </div>
-    );
+  /* ---------- 화면 ---------- */
+  if (authError && !isAdmin) return <CenterMessage>접속하지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.</CenterMessage>;
+  if (user === undefined || (!isAdmin && !user)) return <CenterMessage>불러오는 중입니다…</CenterMessage>;
+  if (isAdmin && !teacher) return <TeacherLogin />;
+  if (!isAdmin && pollId && poll === undefined) return <CenterMessage>불러오는 중입니다…</CenterMessage>;
+  if (!isAdmin && !poll?.ownerUid) {
+    return <CenterMessage>없거나 지금은 쓸 수 없는 투표입니다.<br />선생님께 새 QR 코드나 링크를 받아 다시 들어와 주세요.</CenterMessage>;
   }
 
   /* ========= 📺 전자칠판(전체화면) 발표 모드 ========= */
-  if (viewMode === "admin" && isFullscreen) {
+  if (isAdmin && poll && isFullscreen) {
     return (
       <div className="fixed inset-0 z-50 bg-[#111827] text-white flex flex-col font-sans overflow-hidden animate-fadeIn">
         <div className="flex justify-between items-center p-6 md:p-8">
@@ -707,6 +507,7 @@ export default function App() {
           </div>
           <button 
             onClick={() => setIsFullscreen(false)}
+            aria-label="발표 모드 닫기"
             className="p-3 bg-white/10 hover:bg-white/20 rounded-full transition-colors"
           >
             <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-8 h-8">
@@ -751,7 +552,7 @@ export default function App() {
               <h2 className="text-2xl font-bold text-indigo-200">실시간 결과 (총 {totalVotes}표)</h2>
             </div>
             <div className="flex-1 w-full min-h-0">
-              {isVisibleAdmin ? ( // 💡 여기서 isVisible 대신 isVisibleAdmin으로 수정했습니다!
+              {isVisibleAdmin ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={graphData} margin={{ top: 30, right: 10, bottom: 30, left: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" opacity={0.1} vertical={false} stroke="#FFFFFF" />
@@ -806,7 +607,6 @@ export default function App() {
     );
   }
   /* ============================================== */
-
   return (
     <div className="min-h-screen bg-[#F9FAFB] text-gray-900 flex flex-col font-sans selection:bg-indigo-100 selection:text-indigo-900">
       <header className="sticky top-0 z-20 bg-white/80 backdrop-blur-md border-b border-gray-200/80 shadow-sm">
@@ -814,15 +614,14 @@ export default function App() {
           <div className="flex items-center gap-3.5 w-full">
             <div className="h-10 w-10 shrink-0 rounded-2xl bg-gradient-to-br from-indigo-500 to-indigo-600 text-white grid place-items-center font-bold shadow-sm">V</div>
             <div className="min-w-0 flex-1">
-              {viewMode === "admin" ? (
-                <input
+              {isAdmin && poll ? (
+                <DraftInput
+                  key={pollId}
                   className="text-lg sm:text-xl font-bold text-gray-900 bg-transparent border-b border-transparent focus:border-indigo-400 outline-none px-1 rounded w-full truncate placeholder-gray-300"
                   value={title}
-                  onChange={async (e: React.ChangeEvent<HTMLInputElement>) => {
-                    const v = e.target.value;
-                    setTitle(v);
-                    await patchPoll({ title: v });
-                  }}
+                  onCommit={(v) => patch({ title: v })}
+                  delay={600}
+                  maxLength={200}
                   aria-label="제목"
                   placeholder="투표 제목을 입력하세요"
                 />
@@ -832,29 +631,30 @@ export default function App() {
             </div>
           </div>
 
-          {viewMode === "admin" ? (
-            <div className="hidden sm:flex items-center gap-2 shrink-0">
-              <button onClick={saveJSON} className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm text-sm font-semibold transition-colors" disabled={isWorking}>JSON 저장</button>
-              <button onClick={saveCSV} className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 hover:border-gray-300 text-sm font-medium transition-colors text-gray-700" disabled={isWorking}>CSV 저장</button>
-              <button onClick={() => fileInputRef.current?.click()} className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 hover:border-gray-300 text-sm font-medium transition-colors text-gray-700" disabled={isWorking}>불러오기</button>
-              <input ref={fileInputRef} type="file" accept="application/json" className="hidden" onChange={loadFromFile} />
-            </div>
+          {isAdmin ? (
+            <button onClick={() => { openPoll(""); void signOutTeacher(); }} title={user?.email ?? ""} className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 hover:border-gray-300 text-sm font-medium transition-colors text-gray-700 whitespace-nowrap shrink-0">로그아웃</button>
           ) : (
             <div className="text-xs font-semibold tracking-wide text-indigo-600 bg-indigo-50 px-3 py-1.5 rounded-full shrink-0 border border-indigo-100 hidden sm:block">학생 화면</div>
           )}
         </div>
 
-        {viewMode === "admin" && (
+        {isAdmin && poll && (
           <div className="border-t border-gray-100 bg-white/50">
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex items-center gap-3 text-sm">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center gap-3 text-sm">
               <span className="px-3 py-1 rounded-full bg-white border border-gray-200 text-gray-700 font-semibold shadow-sm">투표 {votedCount}{expectedVoters > 0 ? `/${expectedVoters}` : ""}</span>
               {isClosed ? (
                 <span className="px-3 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold shadow-sm">마감됨</span>
               ) : (
                 <span className="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold shadow-sm">진행중</span>
               )}
-              <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden ml-2 max-w-xs shadow-inner">
+              <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden ml-2 min-w-[60px] max-w-xs shadow-inner">
                 <div className="h-full bg-indigo-500 transition-all duration-500 rounded-full" style={{ width: `${expectedVoters ? Math.min(100, (votedCount / expectedVoters) * 100) : 0}%` }} />
+              </div>
+              <div className="flex items-center gap-2 ml-auto">
+                <button onClick={saveJSON} className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 hover:border-gray-300 text-sm font-medium transition-colors text-gray-700 whitespace-nowrap" disabled={isWorking}>JSON 저장</button>
+                <button onClick={saveCSV} className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 hover:border-gray-300 text-sm font-medium transition-colors text-gray-700 whitespace-nowrap" disabled={isWorking}>CSV 저장</button>
+                <button onClick={() => fileInputRef.current?.click()} className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 hover:border-gray-300 text-sm font-medium transition-colors text-gray-700 whitespace-nowrap" disabled={isWorking}>불러오기</button>
+                <input ref={fileInputRef} type="file" accept="application/json,.json" className="hidden" onChange={loadFromFile} />
               </div>
             </div>
           </div>
@@ -862,65 +662,34 @@ export default function App() {
       </header>
 
       <div className="flex-1 w-full max-w-7xl mx-auto">
-        {viewMode === "admin" ? (
+        {isAdmin ? (
           <AdminView
             {...{
-              currentPid: pollId,
-              allPolls,
-              switchPoll,
-              createNewPoll,
-              deletePoll,
-              togglePollStatus,
-              desc,
-              setDesc: async (v: string) => { setDesc(v); await patchPoll({ desc: v }); },
-              voteLimit,
-              setVoteLimit: async (v: VoteLimit) => { setVoteLimit(v); await patchPoll({ voteLimit: v }); },
-              options, setOptionLabel, addOption, removeOption, recountVotes,
-              ballots,
-              anonymous, setAnonymous: async (b: boolean) => { setAnonymous(b); await patchPoll({ anonymous: b }); },
-              visibilityMode,
-              setVisibilityMode: async (m: Visibility) => { setVisibilityMode(m); await patchPoll({ visibilityMode: m }); },
-              authMode,
-              setAuthMode: async (m: AuthMode) => { setAuthMode(m); await patchPoll({ authMode: m }); },
-              voterList,
-              setVoterList: async (list: string[]) => { setVoterList(list); await patchPoll({ voterList: list }); },
-              deadlineAt,
-              setDeadlineAt: async (t: number | null) => { setDeadlineAt(t); await patchPoll({ deadlineAt: t }); },
-              totalVotes, graphData, isVisible: isVisibleAdmin,
-              expectedVotersText,
-              onExpectedChange: async (e: React.ChangeEvent<HTMLInputElement>) => {
-                const raw = e.target.value ?? "";
-                setExpectedVotersText(raw);
-                const num = raw.replace(/\D/g, "");
-                const safe = num === "" ? 0 : parseInt(num, 10);
-                setExpectedVoters(safe);
-                await patchPoll({ expectedVoters: safe });
-              },
-              isClosed, closeNow, reopen,
-              saveHint, saveToCloud,
-              studentLink, copyStudentLink,
-              showLink, setShowLink,
-              resetAllToDefaults,
-              removeVoter,
-              isWorking,
-              setIsFullscreen,
+              currentPid: pollId, poll: poll ?? null, allPolls, counts, now, notice,
+              switchPoll, createNewPoll, deletePoll, togglePollStatus,
+              patch, options, addOption, removeOption, emptyVotes,
+              voterRows, votedCount, roster: rosterNames(roster), saveRosterText,
+              totalVotes, graphData, isVisible: isVisibleAdmin, isClosed,
+              saveHint, studentLink, copyStudentLink,
+              resetAllToDefaults, removeVoter, isWorking, setIsFullscreen,
             }}
           />
         ) : (
           <StudentView
+            key={pollId}
             {...{
-              desc, options, voteLimit, anonymous,
-              visibilityMode, authMode, voterList, deadlineAt, isVisible: isVisibleStudent,
-              voterName, setVoterName, selected, setSelected, submitVote,
-              totalVotes, graphData, isClosed,
-              pidReady: !!pollId,
-              isWorking,
+              desc, options, totalVotes, graphData, isClosed, isWorking, submitVote, deadlineAt,
+              voteLimit: poll?.voteLimit ?? 1,
+              anonymous: !!poll?.anonymous,
+              visibilityMode: poll?.visibilityMode ?? "always",
+              authMode: poll?.authMode ?? "open",
+              isVisible: isVisibleStudent,
             }}
           />
         )}
       </div>
 
-      {viewMode === "admin" && (
+      {isAdmin && poll && (
         <footer className="w-full bg-white border-t border-gray-200 py-6 mt-auto">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 text-xs text-gray-400 flex flex-col sm:flex-row justify-between items-center gap-3">
             <span className="flex items-center gap-2">현재 방 ID: <span className="font-mono bg-gray-100 px-2 py-1 rounded-md text-gray-600 font-semibold tracking-wider">{pollId}</span></span>
@@ -935,50 +704,36 @@ export default function App() {
 /* ========= Admin View ========= */
 function AdminView(props: AdminViewProps) {
   const {
-    currentPid, allPolls, switchPoll, createNewPoll, deletePoll, togglePollStatus,
-    desc, setDesc,
-    voteLimit, setVoteLimit,
-    options, setOptionLabel, addOption, removeOption, recountVotes,
-    ballots, anonymous, setAnonymous,
-    visibilityMode, setVisibilityMode,
-    authMode, setAuthMode, voterList, setVoterList,
-    deadlineAt, setDeadlineAt,
-    totalVotes, graphData, isVisible,
-    expectedVotersText, onExpectedChange,
-    isClosed, closeNow, reopen,
-    saveHint, saveToCloud,
-    studentLink, copyStudentLink,
-    showLink, setShowLink,
-    resetAllToDefaults,
-    removeVoter,
-    isWorking,
-    setIsFullscreen
+    currentPid, poll, allPolls, counts, now, notice, switchPoll, createNewPoll, deletePoll, togglePollStatus,
+    patch, options, addOption, removeOption, emptyVotes,
+    voterRows, votedCount, roster, saveRosterText,
+    totalVotes, graphData, isVisible, isClosed,
+    saveHint, studentLink, copyStudentLink,
+    resetAllToDefaults, removeVoter, isWorking, setIsFullscreen,
   } = props;
 
-  const [activeTab, setActiveTab] = useState<'list' | 'settings' | 'results' | 'voters' | 'link'>('list');
-  const [rosterInput, setRosterInput] = useState(voterList.join('\n'));
+  const [tab, setActiveTab] = useState<'list' | 'settings' | 'results' | 'voters' | 'link'>('list');
+  const activeTab = poll ? tab : 'list';
+  const [showLink, setShowLink] = useState(false);
 
-  useEffect(() => {
-    setRosterInput(voterList.join('\n'));
-  }, [voterList]);
-
-  const handleRosterBlur = () => {
-    const newList = rosterInput.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-    setVoterList(newList);
-  };
-
-  const votedCount = Object.keys(ballots || {}).length;
-  const ballotEntries: Array<[string, Ballot]> = Object.entries(ballots || {}) as any;
+  const desc = poll?.desc ?? "";
+  const voteLimit = poll?.voteLimit ?? 1;
+  const anonymous = !!poll?.anonymous;
+  const visibilityMode = poll?.visibilityMode ?? "always";
+  const authMode = poll?.authMode ?? "open";
+  const deadlineAt = poll?.deadlineAt ?? null;
+  // 투표가 시작된 뒤 참여 방식을 바꾸면 같은 학생이 두 번 투표할 수 있다
+  const modeLocked = votedCount > 0;
 
   const allPollsArray = useMemo(() => {
     return Object.entries(allPolls)
-      .map(([pid, data]) => ({ pid, ...data }))
+      .map(([pid, data]) => ({ ...data, pid }))
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   }, [allPolls]);
 
   const getTabClass = (tabId: string) => {
     const isActive = activeTab === tabId;
-    return `flex items-center gap-3 px-4 py-3 rounded-2xl transition-all font-semibold text-sm whitespace-nowrap cursor-pointer select-none ${
+    return `flex items-center gap-3 px-4 py-3 rounded-2xl transition-all font-semibold text-sm whitespace-nowrap cursor-pointer select-none disabled:opacity-40 disabled:cursor-not-allowed ${
       isActive 
         ? 'bg-indigo-50 text-indigo-700 shadow-sm border border-indigo-100' 
         : 'text-gray-500 hover:bg-white hover:text-gray-800 hover:shadow-sm border border-transparent'
@@ -998,26 +753,26 @@ function AdminView(props: AdminViewProps) {
           
           <div className="hidden md:block my-2 border-t border-gray-200/60 mx-2"></div>
 
-          <button onClick={() => setActiveTab('settings')} className={getTabClass('settings')}>
+          <button onClick={() => setActiveTab('settings')} disabled={!poll} className={getTabClass('settings')}>
             <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">
               <path strokeLinecap="round" strokeLinejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
               <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
             </svg>
             현재 투표 설정
           </button>
-          <button onClick={() => setActiveTab('results')} className={getTabClass('results')}>
+          <button onClick={() => setActiveTab('results')} disabled={!poll} className={getTabClass('results')}>
             <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">
               <path strokeLinecap="round" strokeLinejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z" />
             </svg>
             실시간 결과 보기
           </button>
-          <button onClick={() => setActiveTab('voters')} className={getTabClass('voters')}>
+          <button onClick={() => setActiveTab('voters')} disabled={!poll} className={getTabClass('voters')}>
             <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">
               <path strokeLinecap="round" strokeLinejoin="round" d="M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z" />
             </svg>
             투표자 목록
           </button>
-          <button onClick={() => setActiveTab('link')} className={getTabClass('link')}>
+          <button onClick={() => setActiveTab('link')} disabled={!poll} className={getTabClass('link')}>
             <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">
               <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m13.35-.622l1.757-1.757a4.5 4.5 0 00-6.364-6.364l-4.5 4.5a4.5 4.5 0 001.242 7.244" />
             </svg>
@@ -1038,8 +793,7 @@ function AdminView(props: AdminViewProps) {
                 </div>
                 <button 
                   onClick={async () => {
-                    await createNewPoll();
-                    setActiveTab('settings');
+                    if (await createNewPoll()) setActiveTab('settings');
                   }} 
                   className="px-5 py-3 text-sm font-bold rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 shadow-md transition-all active:scale-95 flex items-center justify-center gap-2"
                   disabled={isWorking}
@@ -1051,12 +805,15 @@ function AdminView(props: AdminViewProps) {
                 </button>
               </div>
 
+              {notice && <p role="status" className="mb-5 text-sm font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">{notice}</p>}
+              {allPollsArray.length === 0 && (
+                <p className="text-center py-12 text-gray-500 bg-gray-50 rounded-2xl border-2 border-dashed border-gray-200">아직 만든 투표가 없습니다. "새 투표 방 만들기"를 눌러 시작하세요.</p>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {allPollsArray.map((pollData: any) => {
-                  const p_votedCount = Object.keys(pollData.ballots || {}).length;
-                  const p_expected = Number(pollData.expectedVoters || 0);
-                  const p_autoClosed = p_expected > 0 && p_votedCount >= p_expected;
-                  const p_isClosed = pollData.manualClosed || p_autoClosed;
+                {allPollsArray.map((pollData) => {
+                  const p_votedCount = counts[pollData.pid] ?? 0;
+                  const p_isClosed = isPollClosed(pollData, p_votedCount, now);
                   const isActive = currentPid === pollData.pid;
 
                   return (
@@ -1096,10 +853,10 @@ function AdminView(props: AdminViewProps) {
                           {isActive ? '현재 관리중' : '관리(입장)'}
                         </button>
                         <button 
-                          onClick={() => togglePollStatus(pollData.pid, pollData.manualClosed)}
+                          onClick={() => togglePollStatus(pollData.pid, pollData)}
                           className="px-3 py-2 text-sm font-semibold rounded-xl bg-white border border-gray-200 text-gray-600 hover:bg-gray-50 transition"
                         >
-                          {pollData.manualClosed ? '재개' : '마감'}
+                          {p_isClosed ? '재개' : '마감'}
                         </button>
                         <button 
                           onClick={() => deletePoll(pollData.pid)}
@@ -1121,10 +878,12 @@ function AdminView(props: AdminViewProps) {
             <div className="bg-white rounded-3xl shadow-[0_2px_10px_rgb(0,0,0,0.02)] border border-gray-100 p-6 sm:p-8">
               <h2 className="text-xl font-bold text-gray-800 mb-5">현재 방 기본 설정</h2>
               <label className="text-sm font-semibold text-gray-700 block mb-2">투표 설명 안내문</label>
-              <textarea
-                value={desc}
-                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setDesc(e.target.value)}
-                onFocus={() => { if (desc === DEFAULT_DESC) setDesc(""); }}
+              <DraftTextarea
+                key={`desc-${currentPid}`}
+                value={desc === DEFAULT_DESC ? "" : desc}
+                onCommit={(v) => patch({ desc: v })}
+                delay={600}
+                maxLength={2000}
                 className="w-full p-4 border border-gray-200 rounded-2xl outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-gray-50 focus:bg-white transition-all text-sm sm:text-base leading-relaxed resize-none"
                 rows={3}
                 placeholder={DEFAULT_DESC}
@@ -1136,7 +895,7 @@ function AdminView(props: AdminViewProps) {
                     <span className="text-sm font-semibold text-gray-700">투표 방식</span>
                     <select
                       value={voteLimit}
-                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setVoteLimit(Number(e.target.value) as VoteLimit)}
+                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => patch({ voteLimit: Number(e.target.value) })}
                       className="border border-gray-200 rounded-xl px-4 py-2 text-sm sm:text-base bg-white focus:ring-2 focus:ring-indigo-500 outline-none font-medium text-gray-800 cursor-pointer"
                       disabled={isWorking}
                     >
@@ -1148,7 +907,7 @@ function AdminView(props: AdminViewProps) {
                   <div className="flex items-center justify-between p-1">
                     <span className="text-sm font-semibold text-gray-700">익명 모드</span>
                     <label className="relative inline-flex items-center cursor-pointer">
-                      <input type="checkbox" className="sr-only peer" checked={anonymous} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAnonymous(e.target.checked)} disabled={isWorking} />
+                      <input type="checkbox" className="sr-only peer" checked={anonymous} onChange={(e: React.ChangeEvent<HTMLInputElement>) => patch({ anonymous: e.target.checked })} disabled={isWorking || modeLocked} />
                       <div className="w-12 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-indigo-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
                     </label>
                   </div>
@@ -1159,7 +918,7 @@ function AdminView(props: AdminViewProps) {
                     <span className="text-sm font-semibold text-gray-700">결과 공개 시점</span>
                     <select
                       value={visibilityMode}
-                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setVisibilityMode(e.target.value as Visibility)}
+                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => patch({ visibilityMode: e.target.value })}
                       className="border border-gray-200 rounded-xl px-4 py-2 text-sm sm:text-base bg-white focus:ring-2 focus:ring-indigo-500 outline-none font-medium text-gray-800 cursor-pointer"
                       disabled={isWorking}
                     >
@@ -1171,13 +930,16 @@ function AdminView(props: AdminViewProps) {
 
                   {visibilityMode === "deadline" && (
                     <div className="w-full pt-1">
-                      <input
+                      <DraftInput
+                        key={`deadline-${currentPid}`}
                         type="datetime-local"
+                        aria-label="마감 시각"
                         className="border border-gray-200 rounded-xl px-4 py-2 text-sm sm:text-base w-full bg-white focus:ring-2 focus:ring-indigo-500 outline-none font-medium text-gray-800"
-                        value={deadlineAt ? new Date(deadlineAt).toISOString().slice(0, 16) : ""}
-                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDeadlineAt(e.target.value ? new Date(e.target.value).getTime() : null)}
+                        value={toLocalInput(deadlineAt)}
+                        onCommit={(v) => patch({ deadlineAt: v ? new Date(v).getTime() : null })}
                         disabled={isWorking}
                       />
+                      <p className="text-[11px] text-gray-400 font-medium mt-1.5">이 시각에 투표가 마감되고 결과가 공개됩니다. 그 전에 직접 마감해도 결과가 공개됩니다.</p>
                     </div>
                   )}
 
@@ -1186,11 +948,13 @@ function AdminView(props: AdminViewProps) {
                       <span className="text-sm font-semibold text-gray-700">투표 인원 자동마감</span>
                       <span className="text-[11px] text-gray-400 font-medium mt-0.5">0 입력 시 자동마감 안함</span>
                     </div>
-                    <input
-                      type="text" inputMode="numeric" pattern="[0-9]*"
+                    <DraftInput
+                      key={`expected-${currentPid}`}
+                      type="text" inputMode="numeric"
+                      aria-label="자동마감 인원"
                       className="w-24 border border-gray-200 rounded-xl px-4 py-2 text-sm sm:text-base text-right bg-white focus:ring-2 focus:ring-indigo-500 outline-none font-bold text-gray-800"
-                      value={expectedVotersText}
-                      onChange={onExpectedChange}
+                      value={String(poll?.expectedVoters ?? 0)}
+                      onCommit={(v) => patch({ expectedVoters: Math.min(9999, parseInt(v.replace(/\D/g, "") || "0", 10)) })}
                       placeholder="예: 25"
                       disabled={isWorking}
                     />
@@ -1206,31 +970,34 @@ function AdminView(props: AdminViewProps) {
                   </div>
                   <select
                     value={authMode}
-                    onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setAuthMode(e.target.value as AuthMode)}
+                    aria-label="참여자 인증 방식"
+                    onChange={(e: React.ChangeEvent<HTMLSelectElement>) => patch({ authMode: e.target.value })}
                     className="border border-indigo-200 rounded-xl px-4 py-2 text-sm sm:text-base bg-indigo-50 text-indigo-900 font-bold focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer"
-                    disabled={isWorking}
+                    disabled={isWorking || modeLocked}
                   >
                     <option value="open">누구나 참여 (기본)</option>
                     <option value="roster">명단 확인 (사전 등록만)</option>
                   </select>
                 </div>
                 
+                {modeLocked && <p className="text-xs font-semibold text-gray-500">이미 투표한 사람이 있어 익명 모드와 인증 방식은 바꿀 수 없습니다. 바꾸려면 아래 "투표 기록 비우기"를 먼저 하세요.</p>}
+
                 {authMode === 'roster' && (
                   <div className="animate-fadeIn bg-gray-50 p-5 rounded-2xl border border-gray-200 mt-4">
                     <label className="text-sm font-semibold text-gray-700 block mb-2">
                       학급 명렬표 (이름 또는 번호 입력)
                     </label>
-                    <textarea
+                    <DraftTextarea
+                      key={`roster-${currentPid}`}
                       placeholder="투표할 학생들의 이름이나 번호를 줄바꿈(Enter)이나 쉼표(,)로 구분해서 적어주세요.&#13;&#10;예) 1번, 2번, 3번... 또는 김철수, 홍길동..."
-                      value={rosterInput}
-                      onChange={(e) => setRosterInput(e.target.value)}
-                      onBlur={handleRosterBlur}
+                      value={roster.join("\n")}
+                      onCommit={saveRosterText}
                       className="w-full p-4 border border-gray-300 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 bg-white transition-all text-sm leading-relaxed"
                       rows={4}
                     />
                     <div className="mt-2 text-xs text-gray-500 flex justify-between px-1">
                       <span>* 입력 후 영역 바깥을 클릭하면 자동 저장됩니다.</span>
-                      <span className="font-bold text-indigo-600">등록된 명단: {voterList.length}명</span>
+                      <span className="font-bold text-indigo-600">등록된 명단: {roster.length}명</span>
                     </div>
                   </div>
                 )}
@@ -1244,9 +1011,9 @@ function AdminView(props: AdminViewProps) {
                 <div className="flex items-center gap-3">
                   {saveHint && <span className="text-sm text-emerald-600 font-bold bg-emerald-50 px-3 py-1.5 rounded-lg animate-pulse">{saveHint}</span>}
                   {!isClosed ? (
-                    <button onClick={closeNow} className="px-5 py-2.5 text-sm font-bold rounded-xl bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100 hover:text-rose-700 transition-colors shadow-sm" disabled={isWorking}>방 수동 마감</button>
+                    <button onClick={() => poll && togglePollStatus(currentPid, poll)} className="px-5 py-2.5 text-sm font-bold rounded-xl bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100 hover:text-rose-700 transition-colors shadow-sm" disabled={isWorking}>방 수동 마감</button>
                   ) : (
-                    <button onClick={reopen} className="px-5 py-2.5 text-sm font-bold rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-200 hover:bg-emerald-100 hover:text-emerald-700 transition-colors shadow-sm" disabled={isWorking}>방 투표 재개</button>
+                    <button onClick={() => poll && togglePollStatus(currentPid, poll)} className="px-5 py-2.5 text-sm font-bold rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-200 hover:bg-emerald-100 hover:text-emerald-700 transition-colors shadow-sm" disabled={isWorking}>방 투표 재개</button>
                   )}
                 </div>
               </div>
@@ -1257,7 +1024,7 @@ function AdminView(props: AdminViewProps) {
                 <h2 className="text-xl font-bold text-gray-800">보기 (항목) 설정</h2>
                 <div className="flex items-center gap-2">
                   <button onClick={addOption} className="px-4 py-2.5 text-sm font-bold rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors" disabled={isWorking}>+ 항목 추가</button>
-                  <button onClick={saveToCloud} className="px-5 py-2.5 text-sm font-bold rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm transition-all active:scale-95" disabled={isWorking}>변경사항 저장</button>
+                  <span className="text-xs font-medium text-gray-400">바꾸면 자동으로 저장됩니다</span>
                 </div>
               </div>
               
@@ -1268,16 +1035,18 @@ function AdminView(props: AdminViewProps) {
                       className="h-8 w-8 shrink-0 rounded-xl shadow-inner ml-1"
                       style={{ backgroundColor: COLORS[idx % COLORS.length] }}
                     />
-                    <input 
-                      className="flex-1 bg-transparent border-none px-3 py-2 text-base font-medium text-gray-800 outline-none w-full min-w-0" 
-                      value={o.label} 
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setOptionLabel(o.id, e.target.value)} 
-                      disabled={isWorking} 
+                    <DraftInput
+                      className="flex-1 bg-transparent border-none px-3 py-2 text-base font-medium text-gray-800 outline-none w-full min-w-0"
+                      value={o.label}
+                      onCommit={(v) => patch({ [`options/${o.id}/label`]: v })}
+                      delay={600}
+                      maxLength={200}
+                      aria-label={`보기 ${idx + 1} 이름`}
                       placeholder={`보기 ${idx + 1}`}
                     />
                     <div className="flex items-center gap-3 shrink-0 pr-1">
                       <span className="text-sm font-bold text-gray-400 bg-gray-50 px-3 py-1.5 rounded-lg">{o.votes}표</span>
-                      <button onClick={() => removeOption(o.id)} className="p-2 text-gray-400 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-colors" disabled={isWorking} aria-label="삭제">
+                      <button onClick={() => removeOption(o)} className="p-2 text-gray-400 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-colors" disabled={isWorking} aria-label="삭제">
                         <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">
                           <path strokeLinecap="round" strokeLinejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" />
                         </svg>
@@ -1289,7 +1058,7 @@ function AdminView(props: AdminViewProps) {
               
               <div className="mt-8 pt-5 border-t border-gray-100 flex items-center justify-between">
                 <button onClick={resetAllToDefaults} className="px-5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold text-sm transition-colors" disabled={isWorking}>전체 데이터 초기화 (위험)</button>
-                <button onClick={recountVotes} className="px-5 py-2.5 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 font-bold text-sm shadow-sm transition-colors" disabled={isWorking}>투표수 갱신</button>
+                <button onClick={emptyVotes} className="px-5 py-2.5 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 font-bold text-sm shadow-sm transition-colors" disabled={isWorking}>투표 기록 비우기</button>
               </div>
             </div>
           </div>
@@ -1376,39 +1145,34 @@ function AdminView(props: AdminViewProps) {
             <div className="bg-white rounded-3xl shadow-[0_2px_10px_rgb(0,0,0,0.02)] border border-gray-100 p-6 sm:p-8">
               <div className="flex items-center justify-between mb-6 border-b border-gray-100 pb-5">
                 <h2 className="text-xl font-bold text-gray-800">방 투표자 상세 목록</h2>
-                <span className="text-sm font-bold px-4 py-1.5 bg-gray-100 rounded-xl text-gray-700">총 {ballotEntries.length}명 참여</span>
+                <span className="text-sm font-bold px-4 py-1.5 bg-gray-100 rounded-xl text-gray-700">총 {voterRows.length}명 참여</span>
               </div>
               
-              {ballotEntries.length === 0 ? (
+              {anonymous && <p className="mb-5 text-sm font-medium text-gray-600 bg-gray-50 border border-gray-200 rounded-xl px-4 py-3">익명 투표에서는 누가 무엇을 골랐는지 저장하지 않습니다. 그래서 한 사람의 표만 골라 지울 수도 없습니다.</p>}
+              {voterRows.length === 0 ? (
                 <div className="text-center py-16 bg-gray-50 rounded-2xl border-2 border-dashed border-gray-200">
                   <p className="text-gray-500 font-bold text-lg">아직 제출된 투표가 없습니다.</p>
                 </div>
               ) : (
                 <ul className="divide-y divide-gray-100 pr-2 max-h-[600px] overflow-y-auto custom-scrollbar">
-                  {ballotEntries.map(([id, info]) => {
-                    const displayName = (info as any).originalName || info?.name || '익명 투표자';
-                    return (
-                      <li key={id} className="flex items-center justify-between py-4 hover:bg-gray-50 px-4 rounded-2xl transition-colors group">
-                        <div className="min-w-0 flex-1 pr-4">
-                          <div className="font-bold text-gray-800 text-lg truncate flex items-center gap-2">
-                            {displayName}
-                            {anonymous && (info as any).originalName && (
-                              <span className="px-2 py-0.5 bg-gray-200 text-gray-600 text-[10px] rounded-md font-bold">학생화면 익명</span>
-                            )}
-                          </div>
-                          <div className="text-sm font-medium text-gray-400 mt-1">{new Date(info.at).toLocaleString()}</div>
-                        </div>
+                  {voterRows.map((row) => (
+                    <li key={row.key} className="flex items-center justify-between py-4 hover:bg-gray-50 px-4 rounded-2xl transition-colors">
+                      <div className="min-w-0 flex-1 pr-4">
+                        <div className="font-bold text-gray-800 text-lg truncate">{row.name}</div>
+                        <div className="text-sm font-medium text-gray-400 mt-1">{new Date(row.at).toLocaleString()}</div>
+                      </div>
+                      {row.bid && (
                         <div className="flex items-center gap-4 shrink-0">
-                          <div className="text-sm font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-3 py-1.5 rounded-xl truncate max-w-[120px] sm:max-w-[200px]" title={(info.ids || []).join(", ")}>
-                            {(info.ids || []).join(", ")}
+                          <div className="text-sm font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-3 py-1.5 rounded-xl truncate max-w-[120px] sm:max-w-[240px]" title={row.choices.join(", ")}>
+                            {row.choices.join(", ")}
                           </div>
-                          <button onClick={() => removeVoter(id)} className="px-3 py-2 text-sm font-bold rounded-xl bg-white border border-gray-200 text-gray-500 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 shadow-sm transition-colors opacity-100 sm:opacity-0 sm:group-hover:opacity-100" disabled={isWorking}>
+                          <button onClick={() => removeVoter(row)} disabled={isWorking} className="px-3 py-2 text-sm font-bold rounded-xl bg-white border border-gray-200 text-gray-500 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 shadow-sm transition-colors">
                             삭제
                           </button>
                         </div>
-                      </li>
-                    );
-                  })}
+                      )}
+                    </li>
+                  ))}
                 </ul>
               )}
             </div>
@@ -1471,16 +1235,21 @@ function AdminView(props: AdminViewProps) {
 function StudentView(props: StudentViewProps) {
   const {
     desc, options, voteLimit, anonymous,
-    visibilityMode, authMode, voterList, deadlineAt, isVisible,
-    voterName, setVoterName, selected, setSelected,
-    submitVote, totalVotes, graphData, isClosed,
-    pidReady, isWorking,
+    visibilityMode, authMode, deadlineAt, isVisible,
+    submitVote, totalVotes, graphData, isClosed, isWorking,
   } = props;
 
+  const [voterName, setVoterName] = useState("");
+  const [picked, setSelected] = useState<string[]>([]);
+  // 고르는 사이 선생님이 보기를 지우거나 표 수를 줄였을 수 있다
+  const selected = picked.filter((id) => options.some((o) => o.id === id)).slice(0, voteLimit);
+  const needName = !anonymous || authMode === "roster";
   const [submitted, setSubmitted] = useState(false);
   
   const onSubmit = async () => { 
-    const success = await submitVote(); 
+    if (needName && !voterName.trim()) { alert("이름/번호를 입력하세요."); return; }
+    if (selected.length === 0) { alert("선택한 보기가 없습니다."); return; }
+    const success = await submitVote(voterName, selected);
     if (success) {
       setSubmitted(true); 
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1489,15 +1258,9 @@ function StudentView(props: StudentViewProps) {
 
   return (
     <main className="max-w-3xl mx-auto px-4 py-6 md:py-10 space-y-6 md:space-y-8 font-sans">
-      {!pidReady && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-800 p-5 rounded-2xl text-base font-bold text-center shadow-sm">
-          방에 연결되지 않았습니다.<br className="sm:hidden" /> QR 코드나 링크로 다시 접속해 주세요.
-        </div>
-      )}
-
       <div className="bg-white rounded-[2rem] shadow-sm border border-gray-100 p-6 sm:p-8">
         <div className="text-sm font-extrabold text-indigo-600 mb-3 tracking-wide">안내사항</div>
-        <div className="text-lg sm:text-xl whitespace-pre-wrap text-gray-800 leading-relaxed font-medium">{desc}</div>
+        <div className="text-lg sm:text-xl whitespace-pre-wrap text-gray-800 leading-relaxed font-medium">{desc === DEFAULT_DESC ? "아래 보기에서 골라 투표해 주세요." : desc}</div>
       </div>
 
       <div className="bg-white rounded-[2rem] shadow-sm border border-gray-100 p-6 sm:p-8">
@@ -1522,7 +1285,7 @@ function StudentView(props: StudentViewProps) {
           </div>
         )}
 
-        {(!anonymous || authMode === 'roster') && !submitted && (
+        {needName && !submitted && (
           <div className="mb-8">
             <label className="flex flex-col sm:flex-row sm:items-end gap-2 text-base font-extrabold text-gray-800 mb-3">
               이름 또는 번호
@@ -1532,6 +1295,8 @@ function StudentView(props: StudentViewProps) {
             </label>
             <input
               value={voterName}
+              maxLength={NAME_MAX}
+              aria-label="이름 또는 번호"
               onChange={(e: React.ChangeEvent<HTMLInputElement>) => setVoterName(e.target.value)}
               placeholder={authMode === 'roster' ? "선생님이 지정하신 정확한 이름(번호) 입력" : "여기에 입력하세요"}
               className="w-full border-2 border-gray-200 rounded-2xl px-5 py-4 text-lg font-medium outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-500 transition-all bg-gray-50 focus:bg-white placeholder-gray-400"
@@ -1557,12 +1322,7 @@ function StudentView(props: StudentViewProps) {
                   <button
                     key={o.id}
                     onClick={() =>
-                      setSelected((prev: string[]) => {
-                        if (isClosed || isWorking) return prev;
-                        if (prev.includes(o.id)) return prev.filter((x: string) => x !== o.id);
-                        if (prev.length >= voteLimit) return prev;
-                        return [...prev, o.id];
-                      })
+                      setSelected(checked ? selected.filter((x) => x !== o.id) : [...selected, o.id])
                     }
                     className={`group relative flex items-center justify-between p-5 md:p-6 rounded-2xl border-2 transition-all duration-300 text-left w-full
                       ${checked 
@@ -1594,9 +1354,9 @@ function StudentView(props: StudentViewProps) {
               <button
                 onClick={onSubmit}
                 className={`w-full sm:w-auto min-w-[200px] px-10 py-4.5 rounded-2xl font-bold text-lg text-white shadow-lg transition-all duration-300
-                  ${(isClosed || !pidReady || isWorking) ? "bg-gray-400 opacity-50 cursor-not-allowed shadow-none" : "bg-[#10B981] hover:bg-[#059669] hover:shadow-xl active:scale-95"}
+                  ${(isClosed || isWorking) ? "bg-gray-400 opacity-50 cursor-not-allowed shadow-none" : "bg-[#10B981] hover:bg-[#059669] hover:shadow-xl active:scale-95"}
                 `}
-                disabled={isClosed || !pidReady || isWorking}
+                disabled={isClosed || isWorking}
               >
                 투표 제출하기
               </button>

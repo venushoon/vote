@@ -1,0 +1,152 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "polls": {
+      ".read": "auth != null && query.orderByChild === 'ownerUid' && query.equalTo === auth.uid",
+      ".indexOn": [
+        "ownerUid"
+      ],
+      "$pid": {
+        ".read": true,
+        ".write": "auth != null && auth.token.firebase.sign_in_provider === 'google.com' && (data.exists() ? (data.child('ownerUid').val() === auth.uid && (!newData.exists() || newData.child('ownerUid').val() === auth.uid)) : newData.child('ownerUid').val() === auth.uid)",
+        ".validate": "$pid.matches(/^[a-z0-9]{4,20}$/) && newData.hasChildren(['ownerUid','title','createdAt'])",
+        "ownerUid": {
+          ".validate": "newData.val() === auth.uid"
+        },
+        "title": {
+          ".validate": "newData.isString() && newData.val().length <= 200"
+        },
+        "desc": {
+          ".validate": "newData.isString() && newData.val().length <= 2000"
+        },
+        "voteLimit": {
+          ".validate": "newData.val() === 1 || newData.val() === 2"
+        },
+        "options": {
+          "$oid": {
+            ".validate": "newData.hasChildren(['label','order'])",
+            "label": {
+              ".validate": "newData.isString() && newData.val().length <= 200"
+            },
+            "order": {
+              ".validate": "newData.isNumber()"
+            },
+            "$other": {
+              ".validate": "false"
+            }
+          }
+        },
+        "anonymous": {
+          ".validate": "newData.isBoolean()"
+        },
+        "visibilityMode": {
+          ".validate": "newData.val() === 'always' || newData.val() === 'hidden' || newData.val() === 'deadline'"
+        },
+        "authMode": {
+          ".validate": "newData.val() === 'open' || newData.val() === 'roster'"
+        },
+        "deadlineAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "expectedVoters": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "manualClosed": {
+          ".validate": "newData.isBoolean()"
+        },
+        "createdAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "updatedAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "$other": {
+          ".validate": "false"
+        }
+      }
+    },
+    "rosters": {
+      "$pid": {
+        ".read": "auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid",
+        ".write": "auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid",
+        "$key": {
+          ".read": "auth != null",
+          ".validate": "newData.hasChildren(['name','order'])",
+          "name": {
+            ".validate": "newData.isString() && newData.val().length <= 40"
+          },
+          "order": {
+            ".validate": "newData.isNumber()"
+          },
+          "$other": {
+            ".validate": "false"
+          }
+        }
+      }
+    },
+    "counts": {
+      "$pid": {
+        ".read": true,
+        ".write": "auth != null && ((auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid) || (newData.parent().parent().child('tx/'+$pid+'/bid').exists() && newData.parent().parent().child('tx/'+$pid+'/bid').val() !== root.child('tx/'+$pid+'/bid').val() && newData.val() === (root.child('counts/'+$pid).exists() ? root.child('counts/'+$pid).val() : 0) + 1))",
+        ".validate": "newData.isNumber() && newData.val() >= 0"
+      }
+    },
+    "tx": {
+      "$pid": {
+        ".write": "auth != null && ((auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid && !newData.exists()) || (newData.exists() && root.child('polls/'+$pid).exists() && !(root.child('polls/'+$pid).child('manualClosed').val() === true || (root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' && root.child('polls/'+$pid).child('deadlineAt').isNumber() && now >= root.child('polls/'+$pid).child('deadlineAt').val()) || (root.child('polls/'+$pid).child('expectedVoters').val() > 0 && root.child('counts/'+$pid).exists() && root.child('counts/'+$pid).val() >= root.child('polls/'+$pid).child('expectedVoters').val())) && newData.child('bid').isString() && newData.child('bid').val().matches(/^[A-Za-z0-9-]{8,60}$/) && newData.child('key').isString() && newData.child('key').val().matches(/^[nu]_[^\\/.#$]+$/) && newData.child('key').val().length <= 700 && !root.child('ballots/'+$pid+'/'+newData.child('bid').val()).exists() && newData.parent().parent().child('ballots/'+$pid+'/'+newData.child('bid').val()).exists() && !root.child('voters/'+$pid+'/'+newData.child('key').val()).exists() && newData.parent().parent().child('voters/'+$pid+'/'+newData.child('key').val()).exists() && newData.parent().parent().child('counts/'+$pid).val() === (root.child('counts/'+$pid).exists() ? root.child('counts/'+$pid).val() : 0) + 1 && (root.child('polls/'+$pid).child('authMode').val() === 'roster' ? root.child('rosters/'+$pid+'/'+newData.child('key').val()).exists() : (root.child('polls/'+$pid).child('anonymous').val() === true ? newData.child('key').val() === 'u_'+auth.uid : newData.child('key').val().beginsWith('n_')))))",
+        "bid": {
+          ".validate": "newData.isString()"
+        },
+        "key": {
+          ".validate": "newData.isString()"
+        },
+        "$other": {
+          ".validate": "false"
+        }
+      }
+    },
+    "ballots": {
+      "$pid": {
+        ".read": "(auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid) || root.child('polls/'+$pid).child('visibilityMode').val() === 'always' || (root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' && (root.child('polls/'+$pid).child('manualClosed').val() === true || (root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' && root.child('polls/'+$pid).child('deadlineAt').isNumber() && now >= root.child('polls/'+$pid).child('deadlineAt').val()) || (root.child('polls/'+$pid).child('expectedVoters').val() > 0 && root.child('counts/'+$pid).exists() && root.child('counts/'+$pid).val() >= root.child('polls/'+$pid).child('expectedVoters').val())))",
+        ".write": "auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid",
+        "$bid": {
+          ".write": "auth != null && !data.exists() && newData.exists() && newData.parent().parent().parent().child('tx/'+$pid+'/bid').val() === $bid && root.child('tx/'+$pid+'/bid').val() !== $bid && newData.child('a').isString() && root.child('polls/'+$pid).child('options').child(newData.child('a').val()).child('label').exists() && (!newData.child('b').exists() || (root.child('polls/'+$pid).child('voteLimit').val() === 2 && newData.child('b').isString() && newData.child('b').val() !== newData.child('a').val() && root.child('polls/'+$pid).child('options').child(newData.child('b').val()).child('label').exists()))",
+          ".validate": "newData.hasChildren(['a'])",
+          "a": {
+            ".validate": "newData.isString() && newData.val().length <= 80"
+          },
+          "b": {
+            ".validate": "newData.isString() && newData.val().length <= 80"
+          },
+          "$other": {
+            ".validate": "false"
+          }
+        }
+      }
+    },
+    "voters": {
+      "$pid": {
+        ".read": "auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid",
+        ".write": "auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid",
+        "$key": {
+          ".write": "auth != null && !data.exists() && newData.exists() && newData.parent().parent().parent().child('tx/'+$pid+'/key').val() === $key && newData.parent().parent().parent().child('tx/'+$pid+'/bid').val() !== root.child('tx/'+$pid+'/bid').val() && newData.child('at').val() === now && (root.child('polls/'+$pid).child('anonymous').val() === true ? !newData.child('bid').exists() : newData.child('bid').val() === newData.parent().parent().parent().child('tx/'+$pid+'/bid').val()) && (root.child('polls/'+$pid).child('authMode').val() === 'roster' ? newData.child('name').val() === root.child('rosters/'+$pid+'/'+$key+'/name').val() : (root.child('polls/'+$pid).child('anonymous').val() === true ? !newData.child('name').exists() : (newData.child('name').isString() && newData.child('name').val().length > 0)))",
+          ".validate": "newData.hasChildren(['at'])",
+          "at": {
+            ".read": "auth != null",
+            ".validate": "newData.isNumber()"
+          },
+          "name": {
+            ".validate": "newData.isString() && newData.val().length <= 40"
+          },
+          "bid": {
+            ".validate": "newData.isString() && newData.val().length <= 80"
+          },
+          "$other": {
+            ".validate": "false"
+          }
+        }
+      }
+    }
+  }
+}

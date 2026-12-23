@@ -1,7 +1,10 @@
 // src/firebase.ts
 import { initializeApp } from "firebase/app";
-import { getDatabase /*, enableLogging*/ } from "firebase/database";
-import { getAuth, onAuthStateChanged, signInAnonymously } from "firebase/auth";
+import { connectDatabaseEmulator, getDatabase } from "firebase/database";
+import {
+  connectAuthEmulator, getAuth, GoogleAuthProvider, onAuthStateChanged,
+  signInAnonymously, signInWithPopup, signOut, type User,
+} from "firebase/auth";
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FB_API_KEY,
@@ -15,28 +18,22 @@ const app = initializeApp(firebaseConfig);
 export const db = getDatabase(app);
 const auth = getAuth(app);
 
-// 🔎 RTDB 로그가 필요할 때만 잠깐 켜세요 (완료 후 주석!)
-// enableLogging(true); // 또는 enableLogging((msg) => console.debug("[RTDB]", msg));
-
-let _authReady: Promise<void> | null = null;
-/** 앱에서 DB 작업 전에 호출해서 익명 인증을 보장합니다. */
-export function ensureAuth(): Promise<void> {
-  if (_authReady) return _authReady;
-  _authReady = new Promise<void>((resolve, reject) => {
-    const unsub = onAuthStateChanged(
-      auth,
-      async (user) => {
-        try {
-          if (!user) await signInAnonymously(auth);
-          resolve();
-        } catch (e) {
-          reject(e);
-        } finally {
-          unsub();
-        }
-      },
-      reject
-    );
-  });
-  return _authReady;
+// 로컬 시험용 (npm run dev 에서 VITE_USE_EMULATOR=1 일 때만)
+if (import.meta.env.VITE_USE_EMULATOR === "1") {
+  connectDatabaseEmulator(db, "127.0.0.1", 9000);
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
 }
+
+export const watchUser = (cb: (user: User | null) => void) => onAuthStateChanged(auth, cb);
+
+export const isTeacher = (user: User | null): boolean =>
+  !!user && user.providerData.some((p) => p.providerId === "google.com");
+
+export async function signInTeacher(): Promise<void> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  await signInWithPopup(auth, provider);
+}
+
+export const signInStudent = () => signInAnonymously(auth);
+export const signOutTeacher = () => signOut(auth);
