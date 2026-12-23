@@ -309,8 +309,9 @@ export default function App() {
   const announce = async () => {
     if (!poll) return;
     if (votedCount === 0) { alert("아직 투표한 사람이 없습니다."); return; }
-    if (!isClosed) {
-      if (!confirm("아직 투표 중입니다. 투표를 마감하고 결과를 발표할까요?")) return;
+    if (!isClosed && !confirm("아직 투표 중입니다. 투표를 마감하고 결과를 발표할까요?")) return;
+    // 인원이나 시각으로 마감된 투표도 확실히 닫아, 발표한 뒤 표를 지우거나 설정을 바꿔도 다시 열리지 않게 한다
+    if (!poll.manualClosed) {
       if (!(await run(() => patchPoll(pollId, { manualClosed: true }), "", "마감하지 못했습니다."))) return;
     }
     setScreen("reveal");
