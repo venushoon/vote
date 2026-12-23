@@ -16,16 +16,19 @@ const toLocalInput = (t: number | null): string =>
   t ? new Date(t - new Date(t).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : "";
 
 /* ========= 투표 목록 ========= */
-export function PollList({ allPolls, counts, now, notice, isWorking, onOpen, onCreate, onToggle, onDelete }: {
+export function PollList({ allPolls, counts, now, notice, isWorking, onOpen, onCreate, onImport, onToggle, onDelete }: {
   allPolls: Record<string, Poll>; counts: Record<string, number>; now: number; notice: string; isWorking: boolean;
-  onOpen: (pid: string) => void; onCreate: () => void; onToggle: (pid: string, poll: Poll) => void; onDelete: (pid: string) => void;
+  onOpen: (pid: string) => void; onCreate: () => void; onImport: (file: File) => void; onToggle: (pid: string, poll: Poll) => void; onDelete: (pid: string) => void;
 }) {
   const polls = Object.entries(allPolls).sort(([, a], [, b]) => (b.createdAt || 0) - (a.createdAt || 0));
   return (
     <main className="max-w-4xl mx-auto px-4 sm:px-6 py-8">
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <h1 className="font-title text-3xl font-bold">투표 목록</h1>
-        <button onClick={onCreate} disabled={isWorking} className="btn-primary">새 투표 만들기</button>
+        <div className="flex flex-wrap gap-2">
+          <FileButton onFile={onImport} disabled={isWorking} className="btn-plain" />
+          <button onClick={onCreate} disabled={isWorking} className="btn-primary">새 투표 만들기</button>
+        </div>
       </div>
       {notice && <p role="status" className="mb-5 bg-white border-l-4 border-ink px-4 py-3">{notice}</p>}
       {polls.length === 0 ? (
@@ -119,13 +122,13 @@ export function PollRoom(props: RoomProps) {
 
   return (
     <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5">
-      <button onClick={onBack} className="btn-text -ml-2">투표 목록으로</button>
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4 mt-1">
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
         <div className="min-w-0">
           <h1 className="font-title text-3xl font-bold leading-snug">{poll.title || "제목 없음"}</h1>
           <p className="flex items-center gap-3 mt-2"><Status closed={isClosed} /><span>{expected > 0 ? `${expected}명 가운데 ` : ""}<strong>{votedCount}명</strong> 투표</span></p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <button onClick={onBack} className="btn-text">투표 목록</button>
           <button onClick={onToggle} disabled={isWorking} className="btn-plain">{isClosed ? "투표 다시 열기" : "투표 마감하기"}</button>
           <button onClick={onAnnounce} disabled={isWorking} className="btn-primary">결과 발표</button>
         </div>
@@ -148,8 +151,18 @@ export function PollRoom(props: RoomProps) {
   );
 }
 
-function Settings({ poll, options, roster, votedCount, isWorking, connected, patch, addOption, removeOption, saveRosterText, emptyVotes, resetAll, loadFile }: RoomProps) {
-  const fileRef = useRef<HTMLInputElement>(null);
+/** 파일 고르기 버튼. 같은 파일을 다시 골라도 불러온다. */
+function FileButton({ onFile, disabled, className }: { onFile: (file: File) => void; disabled?: boolean; className: string }) {
+  const ref = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <button onClick={() => ref.current?.click()} disabled={disabled} className={className}>파일에서 불러오기</button>
+      <input ref={ref} type="file" accept="application/json,.json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) onFile(f); }} />
+    </>
+  );
+}
+
+function Settings({ poll, options, roster, votedCount, isWorking, connected, patch, addOption, removeOption, saveRosterText, emptyVotes, resetAll, loadFile, saveJSON }: RoomProps) {
   const visibility: Visibility = poll.visibilityMode ?? "always";
   const auth: AuthMode = poll.authMode ?? "open";
   // 투표가 시작된 뒤 참여 방식을 바꾸면 같은 학생이 두 번 투표할 수 있다
@@ -216,11 +229,17 @@ function Settings({ poll, options, roster, votedCount, isWorking, connected, pat
             <label htmlFor="expected"><span className="block font-semibold">자동 마감 인원</span><span className="text-sm text-muted">이 인원이 투표하면 마감합니다. 0이면 쓰지 않습니다.</span></label>
             <DraftInput id="expected" aria-label="자동 마감 인원" inputMode="numeric" value={String(poll.expectedVoters ?? 0)} onCommit={(v) => patch({ expectedVoters: Math.min(9999, parseInt(v.replace(/\D/g, "") || "0", 10)) })} className="field !w-24 text-right font-semibold" />
           </div>
-          <div className="border-t border-ink/30 pt-5 flex flex-wrap gap-x-3">
+          <div className="border-t border-ink/30 pt-5">
+            <h2 className="font-semibold">백업 파일</h2>
+            <p className="text-sm text-muted mt-1 mb-3">설정, 명단, 투표 기록을 모두 담습니다. 불러오면 이 투표의 내용이 파일 내용으로 바뀝니다.</p>
+            <div className="flex flex-wrap gap-2">
+              <button onClick={saveJSON} disabled={isWorking} className="btn-plain">파일로 내보내기</button>
+              <FileButton onFile={loadFile} disabled={isWorking} className="btn-plain" />
+            </div>
+          </div>
+          <div className="border-t border-ink/30 pt-3 -ml-2 flex flex-wrap gap-x-3">
             <button onClick={emptyVotes} disabled={isWorking} className="btn-text">투표 기록 비우기</button>
-            <button onClick={() => fileRef.current?.click()} disabled={isWorking} className="btn-text">JSON 불러오기</button>
             <button onClick={resetAll} disabled={isWorking} className="btn-text">처음 상태로 되돌리기</button>
-            <input ref={fileRef} type="file" accept="application/json,.json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) loadFile(f); }} />
           </div>
         </section>
       </div>
@@ -229,7 +248,7 @@ function Settings({ poll, options, roster, votedCount, isWorking, connected, pat
   );
 }
 
-function ResultsTab({ poll, options, isClosed, isVisible, saveCSV, saveJSON }: RoomProps) {
+function ResultsTab({ poll, options, isClosed, isVisible, saveCSV }: RoomProps) {
   // 이 화면이 교실 화면에 비치고 있을 수 있으므로 발표 전에는 가려 둔다
   const [peek, setPeek] = useState(false);
   const covered = poll.visibilityMode === "announced" && !(poll.announced && isClosed) && !peek;
@@ -246,8 +265,7 @@ function ResultsTab({ poll, options, isClosed, isVisible, saveCSV, saveJSON }: R
         ) : isVisible ? <Results options={options} closed={isClosed} /> : <p className="py-10 text-center text-lg text-muted">"마감 후 공개"로 정한 투표입니다. 마감하면 여기에 결과가 나옵니다.</p>}
       </div>
       <div className="mt-5 flex flex-wrap gap-2">
-        <button onClick={saveCSV} className="btn-plain">엑셀용 CSV 저장</button>
-        <button onClick={saveJSON} className="btn-plain">JSON 저장</button>
+        <button onClick={saveCSV} className="btn-plain">엑셀로 저장</button>
       </div>
     </section>
   );

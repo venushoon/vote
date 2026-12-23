@@ -3,7 +3,7 @@ import { equalTo, onValue, orderByChild, query, ref } from "firebase/database";
 import type { User } from "firebase/auth";
 import { db, isTeacher, signInStudent, signInTeacher, signOutTeacher, watchUser } from "./firebase";
 import {
-  castVote, choicesOf, clearVotes, createPoll, deadlinePassed, deletePollData, exportPoll,
+  castVote, choicesOf, clearVotes, createPoll, deadlinePassed, defaultPoll, deletePollData, exportPoll,
   importPoll, isPollClosed, isResultOpen, patchPoll, removeVoterData, resetPoll, rosterNames,
   saveRoster, tally, uuid,
 } from "./store";
@@ -381,26 +381,47 @@ export default function App() {
     a.href = url; a.download = filename; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
+  /** 예: 우리의선택_급식 투표_2026-12-23_2145 */
+  const fileName = (ext: string) => {
+    const [day, time] = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split("T");
+    const name = (poll?.title ?? "").replace(/[\\/:*?"<>|\s]+/g, " ").trim().slice(0, 40);
+    return `우리의선택_${name || "투표"}_${day}_${time.slice(0, 5).replace(":", "")}.${ext}`;
+  };
 
   const saveJSON = () => {
     if (!poll) return;
-    download(`vote-result-${stamp()}.json`, JSON.stringify(exportPoll(pollId, poll, roster, voters, ballots), null, 2), "application/json");
-    hint("JSON으로 저장했어요.");
+    download(fileName("json"), JSON.stringify(exportPoll(pollId, poll, roster, voters, ballots), null, 2), "application/json");
+    hint("파일로 내보냈어요.");
   };
 
   const saveCSV = () => {
     const cell = (s: string) => (/[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
     const rows = [["보기", "득표수"], ...options.map((o) => [o.label, String(o.votes)])];
     // 맨 앞의 BOM이 있어야 엑셀에서 한글이 깨지지 않는다
-    download(`vote-summary-${stamp()}.csv`, "\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n"), "text/csv");
-    hint("CSV 요약을 저장했어요.");
+    download(fileName("csv"), "\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n"), "text/csv");
+    hint("엑셀 파일로 저장했어요.");
   };
 
+  const IMPORT_FAILED = "불러오지 못했어요. 이 앱에서 내보낸 파일인지 확인하세요.";
+  /** 투표 목록에서 불러오면 새 투표로 만든다. 이미 있는 투표는 건드리지 않는다. */
+  const importAsNew = async (file: File) => {
+    await run(async () => {
+      const data = JSON.parse(await file.text());
+      const pid = await createPoll(uid);
+      try {
+        await importPoll(pid, defaultPoll(uid), data);
+      } catch (e) {
+        await deletePollData(pid);
+        throw e;
+      }
+      setNotice("");
+      openPoll(pid);
+    }, "파일 내용으로 새 투표를 만들었어요.", IMPORT_FAILED);
+  };
   const loadFile = async (file: File) => {
     if (!poll) return;
     if (!confirm("현재 방의 설정, 명단, 투표 결과를 파일 내용으로 바꿀까요?")) return;
-    await run(async () => importPoll(pollId, poll, JSON.parse(await file.text())), "JSON에서 불러왔어요.", "불러오지 못했어요. 이 앱에서 저장한 JSON 파일인지 확인하세요.");
+    await run(async () => importPoll(pollId, poll, JSON.parse(await file.text())), "파일에서 불러왔어요.", IMPORT_FAILED);
   };
 
   /* ---------- 화면 ---------- */
@@ -445,7 +466,7 @@ export default function App() {
         <PollList
           {...{ allPolls, counts, now, notice, isWorking }}
           onOpen={(pid) => { setNotice(""); openPoll(pid); }}
-          onCreate={createNewPoll} onToggle={togglePollStatus} onDelete={deletePoll}
+          onCreate={createNewPoll} onImport={importAsNew} onToggle={togglePollStatus} onDelete={deletePoll}
         />
       ) : poll && isOwner ? (
         <PollRoom
