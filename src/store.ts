@@ -145,14 +145,14 @@ export type VoteResult = "ok" | "not-in-roster" | "already" | "rejected";
 
 const isDenied = (e: unknown) => /permission[_ ]denied/i.test(`${(e as any)?.code} ${(e as any)?.message}`);
 
-export async function castVote(pid: string, poll: Poll, uid: string, rawName: string, ids: string[]): Promise<VoteResult> {
+export async function castVote(pid: string, poll: Poll, uid: string, rawName: string, ids: string[]): Promise<{ result: VoteResult; key: string }> {
   const name = cleanName(rawName);
   const roster = poll.authMode === "roster";
   const key = !roster && poll.anonymous ? `u_${uid}` : nameKey(name);
   const hasVoted = async () => (await get(ref(db, `voters/${pid}/${key}/at`))).exists();
 
-  if (roster && !(await get(ref(db, `rosters/${pid}/${key}`))).exists()) return "not-in-roster";
-  if (await hasVoted()) return "already";
+  if (roster && !(await get(ref(db, `rosters/${pid}/${key}`))).exists()) return { result: "not-in-roster", key };
+  if (await hasVoted()) return { result: "already", key };
 
   const bid = uuid();
   const ballot: RawBallot = ids[1] ? { a: ids[0], b: ids[1] } : { a: ids[0] };
@@ -166,10 +166,10 @@ export async function castVote(pid: string, poll: Poll, uid: string, rawName: st
       [`voters/${pid}/${key}`]: voter,
       [`counts/${pid}`]: increment(1),
     });
-    return "ok";
+    return { result: "ok", key };
   } catch (e) {
     if (!isDenied(e)) throw e;
-    return (await hasVoted()) ? "already" : "rejected";
+    return { result: (await hasVoted()) ? "already" : "rejected", key };
   }
 }
 
