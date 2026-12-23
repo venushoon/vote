@@ -126,6 +126,16 @@ async function closing() {
   await allow("수동 마감 뒤 결과 공개", call("GET", `ballots/${future}`, S));
   const hidden = await room({ visibilityMode: "hidden", manualClosed: true });
   await deny("항상 숨김", call("GET", `ballots/${hidden}`, S));
+  const show = await room({ visibilityMode: "announced" });
+  await allow("발표 방식: 투표", vote(show, S, { key: "n_a", name: "a" }));
+  await deny("발표 방식: 투표 중 비공개", call("GET", `ballots/${show}`, S));
+  await allow("발표 방식: 마감", call("PATCH", `polls/${show}`, T, { manualClosed: true }));
+  await deny("발표 방식: 마감했지만 발표 전", call("GET", `ballots/${show}`, S));
+  await deny("학생이 발표 처리", call("PATCH", `polls/${show}`, S, { announced: true }));
+  await allow("발표 처리", call("PATCH", `polls/${show}`, T, { announced: true }));
+  await allow("발표 뒤 공개", call("GET", `ballots/${show}`, S));
+  await allow("다시 열기", call("PATCH", `polls/${show}`, T, { manualClosed: false }));
+  await deny("다시 열면 비공개", call("GET", `ballots/${show}`, S));
   const limit = await room({ expectedVoters: 2 });
   const r = await Promise.all(["a", "b", "c", "d"].map((x) => vote(limit, S, { key: `n_${x}`, name: x })));
   check("2명 자동마감", r.filter((x) => x.ok).length, 2);

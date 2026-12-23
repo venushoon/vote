@@ -41,7 +41,7 @@
           ".validate": "newData.isBoolean()"
         },
         "visibilityMode": {
-          ".validate": "newData.val() === 'always' || newData.val() === 'hidden' || newData.val() === 'deadline'"
+          ".validate": "newData.val() === 'always' || newData.val() === 'hidden' || newData.val() === 'deadline' || newData.val() === 'announced'"
         },
         "authMode": {
           ".validate": "newData.val() === 'open' || newData.val() === 'roster'"
@@ -60,6 +60,9 @@
         },
         "updatedAt": {
           ".validate": "newData.isNumber()"
+        },
+        "announced": {
+          ".validate": "newData.isBoolean()"
         },
         "$other": {
           ".validate": "false"
@@ -108,7 +111,7 @@
     },
     "ballots": {
       "$pid": {
-        ".read": "(auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid) || root.child('polls/'+$pid).child('visibilityMode').val() === 'always' || (root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' && (root.child('polls/'+$pid).child('manualClosed').val() === true || (root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' && root.child('polls/'+$pid).child('deadlineAt').isNumber() && now >= root.child('polls/'+$pid).child('deadlineAt').val()) || (root.child('polls/'+$pid).child('expectedVoters').val() > 0 && root.child('counts/'+$pid).exists() && root.child('counts/'+$pid).val() >= root.child('polls/'+$pid).child('expectedVoters').val())))",
+        ".read": "(auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid) || root.child('polls/'+$pid).child('visibilityMode').val() === 'always' || ((root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' || (root.child('polls/'+$pid).child('visibilityMode').val() === 'announced' && root.child('polls/'+$pid).child('announced').val() === true)) && (root.child('polls/'+$pid).child('manualClosed').val() === true || (root.child('polls/'+$pid).child('visibilityMode').val() === 'deadline' && root.child('polls/'+$pid).child('deadlineAt').isNumber() && now >= root.child('polls/'+$pid).child('deadlineAt').val()) || (root.child('polls/'+$pid).child('expectedVoters').val() > 0 && root.child('counts/'+$pid).exists() && root.child('counts/'+$pid).val() >= root.child('polls/'+$pid).child('expectedVoters').val())))",
         ".write": "auth != null && root.child('polls/'+$pid).child('ownerUid').val() === auth.uid",
         "$bid": {
           ".write": "auth != null && !data.exists() && newData.exists() && newData.parent().parent().parent().child('tx/'+$pid+'/bid').val() === $bid && root.child('tx/'+$pid+'/bid').val() !== $bid && newData.child('a').isString() && root.child('polls/'+$pid).child('options').child(newData.child('a').val()).child('label').exists() && (!newData.child('b').exists() || (root.child('polls/'+$pid).child('voteLimit').val() === 2 && newData.child('b').isString() && newData.child('b').val() !== newData.child('a').val() && root.child('polls/'+$pid).child('options').child(newData.child('b').val()).child('label').exists()))",

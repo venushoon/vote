@@ -9,7 +9,8 @@
 import { get, increment, ref, serverTimestamp, set, update } from "firebase/database";
 import { db } from "./firebase";
 
-export type Visibility = "always" | "hidden" | "deadline";
+/** announced: 선생님이 "결과 발표"에서 개표를 마친 뒤 공개 */
+export type Visibility = "always" | "hidden" | "deadline" | "announced";
 export type AuthMode = "open" | "roster";
 export type VoteLimit = 1 | 2;
 export type Option = { id: string; label: string; votes: number };
@@ -29,6 +30,7 @@ export type Poll = {
   deadlineAt?: number | null;
   expectedVoters?: number;
   manualClosed?: boolean;
+  announced?: boolean;
   createdAt: number;
   updatedAt?: number;
 };
@@ -61,7 +63,7 @@ export const defaultPoll = (ownerUid: string): Poll => ({
     [uuid()]: { label: "보기 2", order: 1 },
   },
   anonymous: false,
-  visibilityMode: "always",
+  visibilityMode: "announced",
   authMode: "open",
   expectedVoters: 0,
   manualClosed: false,
@@ -79,7 +81,7 @@ export const isPollClosed = (p: Poll, count: number, now: number): boolean =>
 export const isResultOpen = (p: Poll, count: number, now: number): boolean => {
   const mode = p.visibilityMode ?? "always";
   if (mode === "always") return true;
-  return mode === "deadline" && isPollClosed(p, count, now);
+  return (mode === "deadline" || (mode === "announced" && !!p.announced)) && isPollClosed(p, count, now);
 };
 
 export const choicesOf = (b?: RawBallot): string[] => (b ? [b.a, b.b].filter((x): x is string => !!x) : []);
@@ -115,7 +117,7 @@ export const deletePollData = (pid: string) =>
 export const resetPoll = (pid: string, ownerUid: string) =>
   update(ref(db), { ...votesCleared(pid), [`rosters/${pid}`]: null, [`polls/${pid}`]: defaultPoll(ownerUid) });
 
-export const clearVotes = (pid: string) => update(ref(db), votesCleared(pid));
+export const clearVotes = (pid: string) => update(ref(db), { ...votesCleared(pid), [`polls/${pid}/announced`]: null });
 
 export const removeVoterData = (pid: string, key: string, bid: string) =>
   update(ref(db), {
@@ -241,10 +243,11 @@ export async function importPoll(pid: string, current: Poll, data: any): Promise
     desc: text(data.desc, "", 2000),
     voteLimit: data.voteLimit === 2 ? 2 : 1,
     options, anonymous, authMode,
-    visibilityMode: ["always", "hidden", "deadline"].includes(data.visibilityMode) ? data.visibilityMode : "always",
+    visibilityMode: ["always", "hidden", "deadline", "announced"].includes(data.visibilityMode) ? data.visibilityMode : "always",
     deadlineAt: Number(data.deadlineAt) || null,
     expectedVoters: Math.max(0, Number(data.expectedVoters) || 0),
     manualClosed: !!data.manualClosed,
+    announced: !!data.announced,
     createdAt: current.createdAt,
     updatedAt: Date.now(),
   };

@@ -11,8 +11,8 @@ import type { Option, Poll, RawBallot, Roster, Voter } from "./store";
 import { saveNow, track } from "./saving";
 import { Stamp } from "./ui";
 import { PollList, PollRoom } from "./views/AdminView";
-import type { VoterRow } from "./views/AdminView";
-import { BoardView } from "./views/BoardView";
+import type { Tab, VoterRow } from "./views/AdminView";
+import { QrScreen, RevealScreen } from "./views/ScreenViews";
 import { StudentView } from "./views/StudentView";
 import type { Receipt } from "./views/StudentView";
 
@@ -82,7 +82,8 @@ export default function App() {
   const [viewMode, setViewMode] = useState<"admin" | "student">(getView());
   const [user, setUser] = useState<User | null | undefined>(undefined);
   const [authError, setAuthError] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [screen, setScreen] = useState<"" | "qr" | "reveal">("");
+  const [tab, setTab] = useState<Tab>("settings");
   const [isWorking, setIsWorking] = useState(false);
   const [saveHint, setSaveHint] = useState("");
   const [notice, setNotice] = useState("");
@@ -138,7 +139,8 @@ export default function App() {
   /* ---------- 방 선택 ---------- */
   const openPoll = useCallback((pid: string, replace = false) => {
     setPollId(pid);
-    setIsFullscreen(false);
+    setScreen("");
+    setTab("settings");
     const u = new URL(location.href);
     if (pid) u.searchParams.set("pid", pid);
     else u.searchParams.delete("pid");
@@ -146,7 +148,7 @@ export default function App() {
     else history.pushState({}, "", u.toString());
   }, []);
   useEffect(() => {
-    const onBack = () => { setPollId(getPidFromURL()); setIsFullscreen(false); };
+    const onBack = () => { setPollId(getPidFromURL()); setScreen(""); };
     window.addEventListener("popstate", onBack);
     return () => window.removeEventListener("popstate", onBack);
   }, []);
@@ -192,7 +194,7 @@ export default function App() {
   /* ---------- 투표 상태 ---------- */
   const isClosed = !!poll && isPollClosed(poll, votedCount, now);
   const isVisibleStudent = !!poll && isResultOpen(poll, votedCount, now);
-  const isVisibleAdmin = poll?.visibilityMode === "hidden" || isVisibleStudent;
+  const isVisibleAdmin = poll?.visibilityMode === "hidden" || poll?.visibilityMode === "announced" || isVisibleStudent;
 
   const canReadBallots = isAdmin ? isOwner : isVisibleStudent;
   const [retry, setRetry] = useState(0);
@@ -297,11 +299,21 @@ export default function App() {
       return;
     }
     // 시각이나 인원수로 마감된 방은 그 조건도 풀어야 다시 열린다
-    const fields: Record<string, unknown> = { manualClosed: false };
+    const fields: Record<string, unknown> = { manualClosed: false, announced: false };
     const cleared: string[] = [];
     if (deadlinePassed(target, now)) { fields.deadlineAt = null; cleared.push("마감 시각"); }
     if ((target.expectedVoters ?? 0) > 0 && count >= (target.expectedVoters ?? 0)) { fields.expectedVoters = 0; cleared.push("자동마감 인원"); }
     await run(() => patchPoll(pid, fields), `투표를 다시 열었어요.${cleared.length ? ` (${cleared.join(", ")} 해제)` : ""}`, "다시 열지 못했습니다.");
+  };
+
+  const announce = async () => {
+    if (!poll) return;
+    if (votedCount === 0) { alert("아직 투표한 사람이 없습니다."); return; }
+    if (!isClosed) {
+      if (!confirm("아직 투표 중입니다. 투표를 마감하고 결과를 발표할까요?")) return;
+      if (!(await run(() => patchPoll(pollId, { manualClosed: true }), "", "마감하지 못했습니다."))) return;
+    }
+    setScreen("reveal");
   };
 
   const addOption = () => {
@@ -408,8 +420,11 @@ export default function App() {
     );
   }
 
-  if (poll && isOwner && isFullscreen) {
-    return <BoardView {...{ poll, options, votedCount, isClosed, isVisible: isVisibleAdmin, studentLink }} onClose={() => setIsFullscreen(false)} />;
+  if (poll && isOwner && screen === "qr") {
+    return <QrScreen {...{ poll, votedCount, isClosed, studentLink }} onClose={() => setScreen("")} />;
+  }
+  if (poll && isOwner && screen === "reveal") {
+    return <RevealScreen {...{ poll, options }} onFinish={() => { if (!poll.announced) patch({ announced: true }); }} onClose={() => setScreen("")} />;
   }
 
   return (
@@ -434,12 +449,12 @@ export default function App() {
         <PollRoom
           key={pollId}
           {...{
-            pid: pollId, poll, options, roster: rosterNames(roster), voterRows, votedCount,
+            pid: pollId, tab, setTab, poll, options, roster: rosterNames(roster), voterRows, votedCount,
             isClosed, isVisible: isVisibleAdmin, isWorking, connected, studentLink,
             patch, addOption, removeOption, saveRosterText, emptyVotes, removeVoter, saveJSON, saveCSV, loadFile,
           }}
           resetAll={resetAllToDefaults} copyLink={copyStudentLink}
-          onBack={() => openPoll("")} onToggle={() => togglePollStatus(pollId, poll)} onBoard={() => setIsFullscreen(true)}
+          onBack={() => openPoll("")} onToggle={() => togglePollStatus(pollId, poll)} onAnnounce={announce} onBigQr={() => setScreen("qr")}
         />
       ) : <p className="text-center py-20 text-lg">불러오는 중입니다…</p>}
     </div>

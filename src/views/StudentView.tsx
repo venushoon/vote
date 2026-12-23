@@ -21,13 +21,14 @@ function ResultSection({ poll, options, isClosed, isVisible }: Pick<Props, "poll
   return (
     <section className="mt-8 bg-white/60 px-5 py-5 sm:px-7">
       <div className="flex items-baseline justify-between mb-1">
-        <h2 className="text-lg font-bold">{isClosed ? "투표 결과" : "현재 결과"}</h2>
+        <h2 className="text-lg font-bold">{!isVisible ? "결과" : isClosed ? "투표 결과" : "현재 결과"}</h2>
         {isVisible && <span className="text-muted">총 {total}표</span>}
       </div>
       {isVisible ? <Results options={options} closed={isClosed} /> : (
         <p className="text-muted py-3">
           {poll.visibilityMode === "deadline"
             ? <>결과는 마감 후 공개됩니다.{poll.deadlineAt ? ` 공개 예정: ${new Date(poll.deadlineAt).toLocaleString("ko-KR", { dateStyle: "long", timeStyle: "short" })}` : ""}</>
+            : poll.visibilityMode === "announced" ? "선생님이 결과를 발표하면 여기에 나옵니다."
             : "선생님이 결과를 공개하지 않도록 정했습니다."}
         </p>
       )}

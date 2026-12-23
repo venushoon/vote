@@ -92,22 +92,22 @@ function SaveBar({ connected, updatedAt }: { connected: boolean; updatedAt?: num
 }
 
 /* ========= 방 하나 ========= */
-type Tab = "settings" | "results" | "voters" | "link";
+export type Tab = "settings" | "results" | "voters" | "link";
 const TABS: Array<[Tab, string]> = [["settings", "투표용지와 설정"], ["results", "결과"], ["voters", "투표한 사람"], ["link", "QR 코드와 링크"]];
 
 type RoomProps = {
+  tab: Tab; setTab: (tab: Tab) => void;
   pid: string; poll: Poll; options: Option[]; roster: string[]; voterRows: VoterRow[]; votedCount: number;
   isClosed: boolean; isVisible: boolean; isWorking: boolean; connected: boolean; studentLink: string;
   patch: (fields: Record<string, unknown>) => void;
   addOption: () => void; removeOption: (o: Option) => void; saveRosterText: (text: string) => void;
-  onBack: () => void; onToggle: () => void; onBoard: () => void;
+  onBack: () => void; onToggle: () => void; onAnnounce: () => void; onBigQr: () => void;
   emptyVotes: () => void; resetAll: () => void; removeVoter: (row: VoterRow) => void;
   copyLink: () => void; saveJSON: () => void; saveCSV: () => void; loadFile: (file: File) => void;
 };
 
 export function PollRoom(props: RoomProps) {
-  const { pid, poll, votedCount, isClosed, isWorking, onBack, onToggle, onBoard } = props;
-  const [tab, setTab] = useState<Tab>("settings");
+  const { pid, tab, setTab, poll, votedCount, isClosed, isWorking, onBack, onToggle, onAnnounce } = props;
   const expected = poll.expectedVoters ?? 0;
 
   useEffect(resetSaveState, []);
@@ -127,7 +127,7 @@ export function PollRoom(props: RoomProps) {
         </div>
         <div className="flex flex-wrap gap-2">
           <button onClick={onToggle} disabled={isWorking} className="btn-plain">{isClosed ? "투표 다시 열기" : "투표 마감하기"}</button>
-          <button onClick={onBoard} className="btn-primary">전자칠판에 띄우기</button>
+          <button onClick={onAnnounce} disabled={isWorking} className="btn-primary">결과 발표</button>
         </div>
       </div>
 
@@ -197,7 +197,13 @@ function Settings({ poll, options, roster, votedCount, isWorking, connected, pat
             )}
           </div>
           <div>
-            <Choice<Visibility> label="학생에게 결과 공개" value={visibility} items={[["always", "바로 공개"], ["deadline", "마감 후 공개"], ["hidden", "공개 안 함"]]} onPick={(v) => patch({ visibilityMode: v })} />
+            <Choice<Visibility> label="학생에게 결과 공개" value={visibility} items={[["announced", "발표 후 공개"], ["deadline", "마감 후 공개"], ["always", "바로 공개"], ["hidden", "공개 안 함"]]} onPick={(v) => patch({ visibilityMode: v })}
+              help={{
+                announced: '"결과 발표"에서 개표가 끝나면 학생 휴대폰에도 결과가 나옵니다.',
+                deadline: "마감하는 순간 학생 휴대폰에 결과가 나옵니다.",
+                always: "투표하는 중에도 학생이 득표를 볼 수 있습니다.",
+                hidden: "학생 휴대폰에는 나오지 않습니다. 결과 발표 화면에는 나옵니다.",
+              }[visibility]} />
             {visibility === "deadline" && (
               <div className="mt-4">
                 <label htmlFor="deadline" className="block font-semibold mb-2">마감 시각</label>
@@ -223,13 +229,21 @@ function Settings({ poll, options, roster, votedCount, isWorking, connected, pat
   );
 }
 
-function ResultsTab({ options, isClosed, isVisible, saveCSV, saveJSON }: RoomProps) {
+function ResultsTab({ poll, options, isClosed, isVisible, saveCSV, saveJSON }: RoomProps) {
+  // 이 화면이 교실 화면에 비치고 있을 수 있으므로 발표 전에는 가려 둔다
+  const [peek, setPeek] = useState(false);
+  const covered = poll.visibilityMode === "announced" && !(poll.announced && isClosed) && !peek;
   const total = options.reduce((a, o) => a + o.votes, 0);
   return (
     <section className="max-w-3xl pb-12">
       <div className="paper px-5 sm:px-7 py-4">
         <h2 className="text-lg font-bold flex justify-between">{isClosed ? "투표 결과" : "현재 결과"}<span className="font-normal text-muted">총 {total}표</span></h2>
-        {isVisible ? <Results options={options} closed={isClosed} /> : <p className="py-10 text-center text-lg text-muted">"마감 후 공개"로 정한 투표입니다. 마감하면 여기에 결과가 나옵니다.</p>}
+        {covered ? (
+          <div className="py-10 text-center">
+            <p className="text-lg">아직 발표하지 않은 결과입니다.<br />위의 "결과 발표"를 누르면 한 표씩 열어 보여 줍니다.</p>
+            <button onClick={() => setPeek(true)} className="btn-text mt-4">선생님만 먼저 보기</button>
+          </div>
+        ) : isVisible ? <Results options={options} closed={isClosed} /> : <p className="py-10 text-center text-lg text-muted">"마감 후 공개"로 정한 투표입니다. 마감하면 여기에 결과가 나옵니다.</p>}
       </div>
       <div className="mt-5 flex flex-wrap gap-2">
         <button onClick={saveCSV} className="btn-plain">엑셀용 CSV 저장</button>
@@ -261,16 +275,19 @@ function Voters({ poll, voterRows, isWorking, removeVoter }: RoomProps) {
   );
 }
 
-function LinkTab({ studentLink, copyLink }: RoomProps) {
+function LinkTab({ studentLink, copyLink, onBigQr }: RoomProps) {
   return (
     <section className="pb-12 flex flex-col sm:flex-row gap-8 items-start">
-      <div className="paper p-5 w-full max-w-[300px]"><QRCode value={studentLink} size={260} fgColor="#17233F" className="w-full h-auto" /></div>
+      <div className="w-full max-w-[300px]">
+        <div className="paper p-5"><QRCode value={studentLink} size={260} fgColor="#17233F" className="w-full h-auto" /></div>
+        <button onClick={onBigQr} className="btn-primary w-full mt-3 min-h-[52px] text-lg">QR 코드 크게 보기</button>
+      </div>
       <div className="flex-1 min-w-0 w-full max-w-xl">
         <h2 className="text-xl font-bold">휴대폰 카메라로 QR 코드를 찍으면 투표용지가 열립니다</h2>
         <label htmlFor="student-link" className="block font-semibold mt-6 mb-2">학생용 링크</label>
         <input id="student-link" value={studentLink} readOnly onFocus={(e) => e.currentTarget.select()} className="field" />
         <div className="flex flex-wrap gap-2 mt-3">
-          <button onClick={copyLink} className="btn-primary">링크 복사</button>
+          <button onClick={copyLink} className="btn-plain">링크 복사</button>
           <a href={studentLink} target="_blank" rel="noreferrer" className="btn-plain">학생 화면 열어 보기</a>
         </div>
       </div>

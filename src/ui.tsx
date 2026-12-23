@@ -17,7 +17,7 @@ const STROKES = ["M2.5 3h15", "M10 3v14", "M10 10h6", "M5 9v8", "M1.5 17h17"];
 const TALLY_LIMIT = 100;
 
 /** 다섯 표마다 正 한 글자. 글자 폭을 모든 줄에서 같게 해 길이로도 비교할 수 있다. */
-function Tally({ votes, max, size }: { votes: number; max: number; size: number }) {
+export function Tally({ votes, max, size }: { votes: number; max: number; size: string }) {
   if (max > TALLY_LIMIT) {
     return <div style={{ height: size }} className="flex items-center"><div className="h-1/2 bg-stamp transition-all duration-500" style={{ width: `${(votes / max) * 100}%` }} /></div>;
   }
@@ -26,7 +26,7 @@ function Tally({ votes, max, size }: { votes: number; max: number; size: number 
     <div className="flex items-center" style={{ minHeight: size }}>
       {Array.from({ length: Math.ceil(votes / 5) }, (_, g) => (
         <svg key={g} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth={2.4} aria-hidden="true"
-          className="text-stamp shrink-0" style={{ width: `min(${size}px, ${100 / slots}%)`, padding: 2 }}>
+          className="text-stamp shrink-0" style={{ width: `min(${size}, ${100 / slots}%)`, padding: 2 }}>
           {STROKES.slice(0, votes - g * 5).map((d, i) => <path key={i} d={d} className="tally-stroke" />)}
         </svg>
       ))}
@@ -34,28 +34,22 @@ function Tally({ votes, max, size }: { votes: number; max: number; size: number 
   );
 }
 
-export function Results({ options, closed, big = false }: { options: Option[]; closed: boolean; big?: boolean }) {
+export function Results({ options, closed }: { options: Option[]; closed: boolean }) {
   const max = Math.max(0, ...options.map((o) => o.votes));
-  const size = big ? (options.length > 5 ? 44 : 68) : 34;
   return (
-    <ol className={big ? "flex flex-col justify-around min-h-full" : ""}>
-      {options.map((o) => {
-        const top = closed && max > 0 && o.votes === max;
-        return (
-          <li key={o.id} className={`flex items-end gap-4 border-b border-rule last:border-b-0 ${big ? "py-4" : "py-3"}`}>
-            <div className="flex-1 min-w-0">
-              <div className={`font-semibold flex flex-wrap items-center gap-x-3 ${big ? "text-2xl lg:text-3xl mb-1" : "text-base"}`}>
-                {o.label || "(이름 없는 보기)"}
-                {top && <span className={`text-stamp border-2 border-stamp rounded-sm px-1.5 font-bold ${big ? "text-lg" : "text-xs"}`}>최다 득표</span>}
-              </div>
-              <Tally votes={o.votes} max={max} size={size} />
+    <ol>
+      {options.map((o) => (
+        <li key={o.id} className="flex items-end gap-4 py-3 border-b border-rule last:border-b-0">
+          <div className="flex-1 min-w-0">
+            <div className="font-semibold flex flex-wrap items-center gap-x-3">
+              {o.label || "(이름 없는 보기)"}
+              {closed && max > 0 && o.votes === max && <span className="text-stamp border-2 border-stamp rounded-sm px-1.5 text-xs font-bold">최다 득표</span>}
             </div>
-            <div className={`shrink-0 font-bold tabular-nums ${big ? "text-5xl lg:text-6xl" : "text-2xl"}`}>
-              {o.votes}<span className={`font-medium ml-0.5 ${big ? "text-2xl" : "text-sm"}`}>표</span>
-            </div>
-          </li>
-        );
-      })}
+            <Tally votes={o.votes} max={max} size="34px" />
+          </div>
+          <div className="shrink-0 font-bold tabular-nums text-2xl">{o.votes}<span className="font-medium ml-0.5 text-sm">표</span></div>
+        </li>
+      ))}
     </ol>
   );
 }
