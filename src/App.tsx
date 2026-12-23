@@ -1148,7 +1148,7 @@ function AdminView(props: AdminViewProps) {
                 <span className="text-sm font-bold px-4 py-1.5 bg-gray-100 rounded-xl text-gray-700">총 {voterRows.length}명 참여</span>
               </div>
               
-              {anonymous && <p className="mb-5 text-sm font-medium text-gray-600 bg-gray-50 border border-gray-200 rounded-xl px-4 py-3">익명 투표에서는 누가 무엇을 골랐는지 저장하지 않습니다. 그래서 한 사람의 표만 골라 지울 수도 없습니다.</p>}
+              {anonymous && <p className="mb-5 text-sm font-medium text-gray-600 bg-gray-50 border border-gray-200 rounded-xl px-4 py-3">익명 투표에서는 누가 무엇을 골랐는지 선생님도 볼 수 없습니다. 그래서 한 사람의 표만 골라 지울 수도 없습니다.</p>}
               {voterRows.length === 0 ? (
                 <div className="text-center py-16 bg-gray-50 rounded-2xl border-2 border-dashed border-gray-200">
                   <p className="text-gray-500 font-bold text-lg">아직 제출된 투표가 없습니다.</p>

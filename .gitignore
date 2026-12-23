@@ -14,3 +14,7 @@ node_modules
 
 # firebase emulator logs
 *-debug.log
+
+# build output
+dist
+*.tsbuildinfo
